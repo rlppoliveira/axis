@@ -1,0 +1,18 @@
+{
+  "name": "jira-tracker-frontend-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Development checks and vendoring for the Flask-served frontend. Flask runs the application.",
+  "scripts": {
+    "check": "node --check static/app.js",
+    "test": "node --test tests/frontend.test.cjs",
+    "vendor": "node scripts/vendor-assets.cjs",
+    "format": "prettier --write static/app.js static/style.css templates/index.html scripts/*.cjs tests/*.cjs package.json",
+    "format:check": "prettier --check static/app.js static/style.css templates/index.html scripts/*.cjs tests/*.cjs package.json"
+  },
+  "devDependencies": {
+    "dompurify": "3.5.0",
+    "jsdom": "29.1.1",
+    "prettier": "3.10.1"
+  }
+}

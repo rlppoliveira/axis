@@ -1,0 +1,13 @@
+local-data/
+node_modules/
+.env
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3

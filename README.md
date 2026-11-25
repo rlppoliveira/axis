@@ -1,0 +1,87 @@
+# Jira Tracker
+
+Aplicação Flask com a interface HTML/CSS/JavaScript fornecida, pronta para trabalhar com dados fictícios sem acesso ao Atlassian.
+
+## Arrancar neste computador
+
+```powershell
+cd C:\workspace\jira-tracker
+.\start.ps1
+```
+
+Abrir **http://127.0.0.1:5055**. Terminar com Ctrl+C. O script usa primeiro `.venv`, depois o Python portátil já preparado em `C:\workspace\.tools\python`, e finalmente o Python do sistema.
+
+Para instalar noutro ambiente com Python 3.10 ou superior:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\start.ps1
+```
+
+Não é necessário executar npm para usar a aplicação. O Flask serve a página e todos os recursos, incluindo DOMPurify e os ícones. O frontend não depende de fontes externas.
+
+## Estrutura
+
+| Caminho | Função |
+| --- | --- |
+| `app.py` | Servidor Flask, API, persistência e processamento de documentos |
+| `demo_jira.py` | Simulação local da API Jira, sem pedidos de rede |
+| `templates/index.html` | Página renderizada pelo Flask |
+| `static/app.js`, `static/style.css` | Interface fornecida, corrigida e formatada |
+| `static/vendor/` | DOMPurify e respetiva licença |
+| `tests/` | Testes Python e integração da interface com Flask |
+| `scripts/vendor-assets.cjs` | Atualização da cópia local de DOMPurify |
+| `local-data/` | Bases SQLite, documentos gerados e logs locais |
+| `archive/node-prototype/` | Protótipo Node anterior, incluindo os seus dados preservados |
+| `archive/source-snapshots/` | Cópias intactas dos ficheiros recebidos |
+| `archive/recovery/` | Original de `app.py`, script de recuperação e documentação histórica |
+
+Os novos ficheiros usam JavaScript diretamente e templates Jinja; não incluem componentes React. A aplicação continua a suportar um futuro build React em `frontend/dist`, ou noutro caminho definido por `FRONTEND_DIST`. Quando existe, esse build tem prioridade sobre o template Flask.
+
+## Demonstração e dados locais
+
+Os filtros rápidos **All / Open / In progress / Testing / Ready / Closed** seguem a barra de referência. **Testing** inclui QA/UAT sem depender do papel de BA; **Ready** inclui estados cujo nome começa por Ready. Os restantes estados mantêm a categoria Jira (Open, In progress ou Closed), incluindo bloqueados e estados personalizados. Estes grupos usam regras de nome para Testing/Ready; não representam uma descoberta do significado de workflows arbitrários. Há sempre um grupo de fallback, mesmo quando não existe estado/categoria.
+
+O botão **Filtros** reúne estado exato, sprint, pessoa e âmbito de responsáveis. O seletor de estado descobre automaticamente todos os estados presentes nos tickets carregados, com nomes originais e contagens. Novos estados aparecem ao atualizar a lista; tickets sem estado têm **No status provided**. Cada ticket pertence a exatamente uma opção de estado e a um grupo rápido. **All** remove a seleção de estado/grupo; pesquisa, papel e sprint continuam aplicados. O alerta BA mantém o seu atalho próprio.
+
+Esta cobertura corresponde aos tickets devolvidos pela API, respeitando permissões, projetos, pessoa, pesquisa e sprint. Não inclui estados sem tickets carregados nem tickets fora da consulta atual (que mantém o limite original de criação desde 2025-01-01). A lista de transições para alterar um ticket é uma funcionalidade distinta.
+
+`JIRA_DEMO_MODE=1` está ativo por defeito. A interface identifica os dados como fictícios. Comentários e alterações de estado exigem revisão e confirmação, mas são simulados localmente. Os links fictícios abrem detalhes locais.
+
+- `local-data/demo-tracker.db`: notas, rascunhos, seguimento e preferências.
+- `local-data/jira-demo.sqlite3`: comentários, estados e histórico dos tickets simulados.
+- `local-data/demo-documentation-drafts/`: documentos gerados.
+
+As bases existentes foram preservadas. Os testes usam bases temporárias. As bases do protótipo Node ficam arquivadas separadamente; os seus dados não foram convertidos para o esquema Flask.
+
+Pode copiar `.env.example` para `.env` para alterar a porta ou a configuração. `TRACKER_DB_PATH`, `JIRA_DEMO_DB_PATH` e `DOCUMENTATION_DRAFTS_PATH` permitem definir caminhos alternativos. `/api/config` fornece `demoMode` e o token CSRF; pedidos de escrita enviam esse token com o cookie da sessão.
+
+## Integrações opcionais ainda em falta
+
+O painel lateral é uma coluna integrada no workspace. Em **Notes**, pode guardar uma nota privada ou preparar o texto (incluindo notas já guardadas) para revisão e publicação como comentário. Em **Edit ticket**, os campos são descobertos por `editmeta` e as transições pelo workflow do ticket. As escritas voltam a verificar permissões e campos disponíveis; conflitos com valores alterados desde a abertura devolvem erro 409. Este controlo compara os valores antes de enviar, sem garantir atomicidade contra edições simultâneas no Jira remoto.
+
+Os campos simples têm controlos próprios. Valores complexos usam JSON para preservar dados e formatação; ações que não pertencem à edição de campos, como anexos, worklogs, ligações, mover ou eliminar tickets, continuam disponíveis através de **Open ticket in Jira**. A aplicação não implementa todas as operações do Jira. O adaptador real deverá fornecer `jira_api_edit_issue(issue_key, fields)` para PUT `/rest/api/3/issue/{key}`, além das funções de leitura/comentários/transições existentes, usando a identidade OAuth do utilizador, sem ignorar permissões. Sem esse método, a edição aparece desativada. A integração real ainda não foi validada.
+
+- **Atlassian real:** requer o módulo original `atlassian_oauth.py`, configuração OAuth e `JIRA_DEMO_MODE=0`. Esse módulo não foi fornecido.
+- **Propostas automáticas de documentação:** requerem Ollama local e o módulo original `documentation_review.py`, também não fornecido. A aplicação apresenta um erro controlado quando indisponível.
+- **Atualização automática do índice Word:** depende de Microsoft Word/COM no Windows. A inspeção e alteração OOXML são testadas; a automação Word e o modelo local são simulados nos testes.
+
+## Verificar e manter
+
+```powershell
+# Neste workspace; noutro ambiente usar o Python da instalação local.
+..\.tools\python\python.exe -m unittest discover -s tests -v
+
+# Ferramentas de desenvolvimento do frontend (Node 24.14+).
+npm ci
+npm run check
+npm test
+npm run format:check
+```
+
+`npm test` inicia um Flask temporário e verifica, com jsdom, carregamento sem OAuth, pesquisa, seguimento, notas, comentários simulados, estados, configurações e sanitização de conteúdo. Não substitui uma validação visual num navegador. Os testes Python bloqueiam rede externa e verificam API, versões, revisões, persistência, filtros e documentos Word.
+
+Para atualizar a cópia vendorizada após atualizar DOMPurify no lockfile, executar `npm run vendor`. Para formatar o frontend, executar `npm run format`. As versões das ferramentas ficam fixadas em `package-lock.json`.
+
+Os ficheiros em `archive/` são referências históricas: não são pontos de entrada da aplicação e as suas instruções antigas não devem ser usadas para arrancar a versão atual.

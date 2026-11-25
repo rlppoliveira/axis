@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f6f7f4">
+    <title>My Jira Queue</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="{{ url_for('static', filename='purify.min.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="wordmark" href="/" aria-label="My Jira Queue home"><span class="brand-mark">J</span> MY QUEUE</a>
+      <span class="connection"><span class="connection-dot" id="connection-dot"></span><span id="connection-label">Checking Jira</span></span>
+      <div class="auth-actions">
+        <button class="disconnect-button" id="disconnect-button" type="button" hidden>Disconnect</button>
+        <button id="workspace-settings-button" class="icon-button workspace-settings-trigger" type="button" title="Workspace settings" aria-label="Workspace settings"><img src="{{ url_for('static', filename='workspace-settings.svg') }}" width="19" height="19" alt=""></button>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="heading-row">
+        <div>
+          <h1><span id="queue-title">My Workspace</span><span class="period">.</span></h1>
+          <p class="subheading" id="updated-label">Loading your assigned work</p>
+        </div>
+        <button class="refresh-button" id="refresh-button" type="button" title="Refresh tickets">
+          <span aria-hidden="true">↻</span> Refresh
+        </button>
+      </section>
+
+      <section class="setup-banner" id="setup-banner" hidden>
+        <strong id="setup-title">Connect Atlassian</strong>
+        <p id="setup-description">Authorize this local app to read your Jira tickets.</p>
+        <a class="connect-button" id="connect-button" href="/auth/atlassian">Connect Atlassian</a>
+        <p class="setup-hint">OAuth tokens are encrypted locally. Comment publishing requires separate authorization.</p>
+      </section>
+
+      <section class="error-banner" id="error-banner" role="alert" hidden></section>
+
+      <section class="ba-warning" id="ba-warning" role="status" hidden>
+        <strong id="ba-warning-text"></strong>
+        <button class="text-button" id="show-ba-testing" type="button">View tickets</button>
+      </section>
+
+      <section class="summary-strip" aria-label="Ticket summary">
+        <div class="summary-cell"><span class="summary-label">OPEN</span><strong id="open-count">--</strong></div>
+        <div class="summary-cell"><span class="summary-label">IN PROGRESS</span><strong id="progress-count">--</strong></div>
+        <div class="summary-cell"><span class="summary-label">FOLLOW UPS</span><strong id="follow-up-count">--</strong><span class="summary-detail">Scheduled on active tickets</span></div>
+        <div class="summary-cell"><span class="summary-label">STALE</span><strong id="stale-count">--</strong><span class="summary-detail">No Jira update in 7+ days</span></div>
+      </section>
+
+      <section class="digest" id="digest-panel" aria-live="polite">
+        <div class="digest-heading"><div><h2>What's New</h2><p id="digest-summary">Checking recent activity</p></div></div>
+        <button id="digest-button" class="text-button" type="button">Build brief <span aria-hidden="true">→</span></button>
+        <div class="digest-result" id="digest-result" hidden></div>
+      </section>
+
+      <section class="work-section">
+        <div class="list-heading">
+          <div class="queue-scope">
+            <div class="role-switch" role="group" aria-label="Ticket ownership and role">
+              <button id="everyone-filter" type="button" aria-pressed="false" title="All owners in included workspace projects; temporarily overrides Only mine">Everyone</button>
+              <button type="button" data-role="all" aria-pressed="true">All roles</button>
+              <button type="button" data-role="assignee" aria-pressed="false">Assignee</button>
+              <button type="button" data-role="ba" aria-pressed="false">BA</button>
+              <button type="button" data-role="reporter" aria-pressed="false">Reporter</button>
+            </div>
+          </div>
+          <div class="queue-search">
+            <label class="sprint-picker"><span class="sr-only">Sprint</span><select id="sprint-filter" aria-label="Sprint"><option value="">All sprints</option><option value="__none__">No sprint</option></select></label>
+            <div class="people-dropdown" id="people-dropdown">
+              <button class="person-picker" id="person-picker" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="person-panel"><span id="person-label">People</span><span aria-hidden="true">▾</span></button>
+              <div class="person-panel" id="person-panel" role="dialog" aria-label="People search" hidden>
+                <label class="sr-only" for="person-search">Search people</label>
+                <input id="person-search" type="search" placeholder="Search people" autocomplete="off" maxlength="100" aria-controls="person-results" aria-describedby="person-search-status person-projects">
+                <button class="text-button person-self" id="person-self" type="button" hidden>My tickets</button>
+                <p id="person-projects" class="person-projects"></p>
+                <p id="person-search-status" role="status" aria-live="polite"></p>
+                <ul id="person-results"></ul>
+              </div>
+            </div>
+            <label class="search-box"><span class="search-icon" aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Find a ticket" aria-label="Find a ticket"></label>
+          </div>
+        </div>
+
+        <nav class="filters" aria-label="Filter tickets">
+          <button class="filter-button active" data-filter="all" type="button" aria-pressed="true">All <span id="all-filter-count">0</span></button>
+          <button class="filter-button" data-filter="open" type="button" aria-pressed="false">Open <span id="open-filter-count">0</span></button>
+          <button class="filter-button" data-filter="progress" type="button" aria-pressed="false">In progress <span id="progress-filter-count">0</span></button>
+          <button class="filter-button" data-filter="testing-attention" type="button" aria-pressed="false">Testing <span id="testing-filter-count">0</span></button>
+          <button class="filter-button" data-filter="ready" type="button" aria-pressed="false">Ready <span id="ready-filter-count">0</span></button>
+          <button class="filter-button" data-filter="done" type="button" aria-pressed="false">Closed <span id="closed-filter-count">0</span></button>
+          <span class="filter-separator" aria-hidden="true"></span>
+          <button class="filter-button" data-filter="documentation" type="button" aria-pressed="false">Documentation <span id="documentation-filter-count">0</span></button>
+          <button class="filter-button" data-filter="watched" type="button" aria-pressed="false">Following <span id="following-filter-count">0</span></button>
+          <button class="filter-button" data-filter="notes" type="button" aria-pressed="false">With notes <span id="notes-filter-count">0</span></button>
+        </nav>
+
+        <div id="documentation-toolbar" class="documentation-toolbar" hidden>
+          <button id="documentation-select-mode" class="history-button" type="button">Select for documentation</button>
+          <div hidden><button id="documentation-exclude" type="button" disabled>Exclude</button><button id="documentation-mark" type="button" disabled>Mark published</button><button id="documentation-restore" type="button" disabled>Restore pending</button></div>
+          <p id="documentation-feedback" class="draft-feedback" role="status"></p>
+        </div>
+        <section id="documentation-drafts-panel" class="documentation-drafts-panel" hidden aria-labelledby="documentation-drafts-title">
+          <h3 id="documentation-drafts-title" class="sr-only">Guide drafts</h3>
+          <ul id="documentation-drafts-list" class="documentation-drafts-list"></ul>
+        </section>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th id="documentation-select-heading" class="documentation-checkbox-cell" scope="col" hidden><input id="documentation-select-all" type="checkbox" aria-label="Select all visible documentation tickets" title="Select all visible tickets"></th><th scope="col">TICKET</th><th scope="col">STATUS</th><th scope="col">PRIORITY</th><th scope="col">UPDATED</th><th scope="col">FOLLOW-UP</th><th scope="col"><span class="sr-only">Ticket actions</span></th></tr></thead>
+            <tbody id="ticket-rows"><tr><td class="loading-cell" colspan="6">Loading tickets…</td></tr></tbody>
+          </table>
+          <div class="empty-state" id="empty-state" hidden><span class="empty-mark">—</span><h3 id="empty-title">No matching tickets</h3><p id="empty-description">No tickets match this view.</p></div>
+        </div>
+        <div id="documentation-selection-tray" class="documentation-selection-tray" hidden>
+          <div><strong id="documentation-selection-count">0 Jiras selected for documentation</strong><p id="documentation-selection-keys"></p><p id="documentation-selection-guide"></p><p id="documentation-selection-error" role="status" hidden>This batch exceeds the 5-Jira limit.</p></div>
+          <div class="documentation-selection-actions"><button id="documentation-clear-selection" class="history-button" type="button">Clear</button><button id="documentation-review" class="save-button" type="button" disabled>Create draft</button></div>
+        </div>
+      </section>
+
+      <footer>Personal notes, follow-ups and unpublished drafts stay on this computer.</footer>
+    </main>
+
+    <aside id="jira-quick-view" class="jira-quick-view" aria-labelledby="jira-quick-title" hidden>
+      <header class="quick-view-header">
+        <div><p class="eyebrow" id="jira-quick-key">JIRA</p><h2 id="jira-quick-title"></h2></div>
+        <button id="jira-quick-close" class="icon-button" type="button" aria-label="Close Jira quick view">×</button>
+      </header>
+      <div class="quick-view-body">
+        <dl id="jira-quick-overview" class="detail-overview" aria-label="Ticket properties"><div class="overview-field"><dt>Status</dt><dd id="jira-quick-status"></dd></div></dl>
+        <details class="issue-hierarchy hierarchy-disclosure" open aria-labelledby="jira-quick-hierarchy-title"><summary><h3 id="jira-quick-hierarchy-title">Parent &amp; children</h3></summary><div id="jira-quick-hierarchy"></div></details>
+        <p id="jira-quick-feedback" class="draft-feedback" role="status"></p>
+        <section class="quick-view-section description-section" aria-labelledby="jira-quick-description-heading">
+          <h3 id="jira-quick-description-heading">Description</h3>
+          <div id="jira-quick-description" class="jira-text"></div>
+        </section>
+        <section class="quick-view-section" aria-labelledby="jira-quick-comments-heading">
+          <h3 id="jira-quick-comments-heading">Recent comments <span id="jira-quick-comment-count"></span></h3>
+          <ol id="jira-quick-comments" class="jira-comments"></ol>
+        </section>
+        <section class="quick-view-section" aria-labelledby="jira-quick-history-heading">
+          <h3 id="jira-quick-history-heading">Status history</h3>
+          <ol id="jira-quick-history" class="history-list"></ol>
+        </section>
+      </div>
+    </aside>
+
+    <dialog id="documentation-mark-dialog" class="ticket-dialog" aria-labelledby="documentation-mark-title">
+      <form method="dialog" class="dialog-header"><h2 id="documentation-mark-title">Documentation mark</h2><button class="icon-button" value="close" aria-label="Close documentation mark">×</button></form>
+      <div class="dialog-body"><p id="documentation-mark-tickets" class="documentation-mark-tickets"></p>
+        <div id="documentation-reference-fields"><label class="field-label" for="documentation-reference">Document name or path</label><input id="documentation-reference" class="text-input" maxlength="1000"><label class="publish-confirmation"><input id="documentation-mark-confirmed" type="checkbox"><span>These tickets are already included in this document.</span></label></div>
+        <p id="documentation-mark-feedback" class="draft-feedback" role="status"></p><div class="dialog-actions"><button id="documentation-mark-save" class="save-button" type="button">Save local marks</button></div>
+      </div>
+    </dialog>
+
+    <dialog id="workspace-settings-dialog" class="ticket-dialog workspace-settings-dialog" aria-labelledby="workspace-settings-title">
+      <form method="dialog" class="dialog-header"><div><p class="eyebrow">PREFERENCES</p><h2 id="workspace-settings-title">Workspace settings</h2></div><button class="icon-button" value="close" aria-label="Close settings">×</button></form>
+      <div class="dialog-body">
+        <div class="workspace-project-picker"><label class="field-label" for="workspace-project-picker">Add a project</label><div class="workspace-project-search"><input id="workspace-project-picker" class="text-input" list="workspace-project-options" placeholder="Project name or key" maxlength="100" autocomplete="off"><datalist id="workspace-project-options"></datalist><button id="workspace-settings-add" class="icon-button" type="button" title="Add project" aria-label="Add project">+</button></div><p id="workspace-discovery-feedback" class="workspace-discovery-feedback" role="status"></p></div>
+        <div class="workspace-list-heading"><span>Selected projects</span><span>Visibility</span></div>
+        <div id="workspace-settings-rows" class="workspace-settings-list" role="list" aria-label="Selected projects"></div>
+        <p id="workspace-settings-feedback" class="draft-feedback" role="status" aria-live="polite"></p>
+      </div>
+      <div class="dialog-actions workspace-settings-footer"><button id="workspace-settings-cancel" class="history-button" type="button">Cancel</button><button id="workspace-settings-save" class="save-button" type="button">Save settings</button></div>
+    </dialog>
+
+    <dialog id="ticket-dialog" class="ticket-dialog">
+      <form method="dialog" class="dialog-header"><div class="dialog-title-group"><p class="eyebrow" id="dialog-key">TICKET</p><div class="dialog-title-row"><h2 id="dialog-title"></h2><span class="ticket-status-badge" id="ticket-status"></span></div></div><button class="icon-button" value="close" aria-label="Close">×</button></form>
+      <div class="dialog-body">
+        <dl id="ticket-overview" class="detail-overview" aria-label="Ticket properties"></dl>
+        <details class="issue-hierarchy hierarchy-disclosure" open aria-labelledby="ticket-hierarchy-title"><summary><h3 id="ticket-hierarchy-title">Parent &amp; children</h3></summary><div id="ticket-hierarchy"></div></details>
+        <div class="detail-tabs" role="tablist" aria-label="Ticket details">
+          <button type="button" id="notes-tab" role="tab" data-detail-tab="notes" aria-controls="notes-panel" aria-selected="true">Notes</button>
+          <button type="button" id="drafts-tab" role="tab" data-detail-tab="drafts" aria-controls="drafts-panel" aria-selected="false" tabindex="-1">Drafts</button>
+          <button type="button" id="jira-tab" role="tab" data-detail-tab="jira" aria-controls="jira-panel" aria-selected="false" tabindex="-1">Jira</button>
+        </div>
+        <section id="notes-panel" role="tabpanel" aria-labelledby="notes-tab">
+        <label class="watch-toggle"><input id="watch-input" type="checkbox"><span>Follow this ticket</span></label>
+        <label class="field-label" for="next-step-input">Next step</label>
+        <input id="next-step-input" class="text-input" type="text" maxlength="500" placeholder="What needs to happen next?">
+        <label class="field-label" for="follow-up-input">Follow-up date</label>
+        <input id="follow-up-input" class="text-input date-input" type="date">
+        <p class="save-feedback" id="save-feedback" role="status"></p>
+        <div class="note-composer">
+          <div class="note-composer-heading"><label class="field-label" id="note-editor-label" for="notes-input">New private note</label><button class="history-button" id="note-new" type="button" hidden>New note</button></div>
+          <textarea id="notes-input" class="text-input notes-input" rows="2" maxlength="4000" placeholder="Add a personal note"></textarea>
+          <div class="dialog-actions"><button class="history-button" id="prepare-draft-button" type="button" disabled>Prepare Draft from selection</button><button class="save-button" id="note-save" type="button">Add note</button></div>
+          <p id="note-feedback" class="draft-feedback" role="status"></p>
+        </div>
+        </section>
+        <section id="drafts-panel" role="tabpanel" aria-labelledby="drafts-tab" hidden>
+          <p class="local-only-note">Drafts stay on this computer. Nothing is sent to Jira until you review the preview and explicitly commit it.</p>
+          <label class="field-label" for="draft-title">Title</label>
+          <input id="draft-title" class="text-input" maxlength="100" value="Update">
+          <label class="field-label" for="draft-body">Comment</label>
+          <textarea id="draft-body" class="text-input notes-input" rows="6" maxlength="16000"></textarea>
+          <label class="field-label" for="draft-status">Jira status change</label>
+          <select id="draft-status" class="text-input" disabled><option value="">No status change</option></select>
+          <p id="draft-status-feedback" class="draft-state" role="status"></p>
+          <button id="verify-status" class="history-button" type="button" hidden>Verify Jira status</button>
+          <div id="draft-history-controls" class="draft-history" hidden>
+            <label class="field-label" for="draft-history-select">Saved versions</label>
+            <div class="draft-history-controls"><select id="draft-history-select" class="text-input"></select><button id="draft-history-restore" class="history-button" type="button" disabled>Restore</button></div>
+          </div>
+          <a id="draft-receipt" class="draft-receipt" target="_blank" rel="noopener noreferrer" hidden></a>
+          <div class="dialog-actions"><button id="draft-save" class="save-button" type="button">Save draft locally</button><button id="draft-review" class="history-button" type="button" hidden disabled>Review comment</button><button id="draft-review-status" class="history-button" type="button" hidden disabled>Review status</button></div>
+          <p id="draft-feedback" class="draft-feedback" role="status"></p>
+          <section id="status-review" class="comment-review" aria-labelledby="status-review-heading" hidden>
+            <h3 id="status-review-heading">Review Jira status change</h3>
+            <p id="status-review-ticket"></p>
+            <p id="status-review-diff"></p>
+            <a id="authorize-jira-changes" class="connect-button" href="/auth/atlassian?comments=1" hidden>Authorize Jira changes</a>
+            <label class="publish-confirmation"><input id="status-confirmed" type="checkbox"><span id="status-confirmation-label"></span></label>
+            <div class="dialog-actions"><button id="cancel-status-review" class="history-button" type="button">Cancel review</button><button id="apply-status" class="save-button" type="button" disabled>Apply status to Jira</button></div>
+          </section>
+          <section id="comment-review" class="comment-review" aria-labelledby="comment-review-heading" hidden>
+            <h3 id="comment-review-heading">Review Jira comment</h3>
+            <p id="review-ticket"></p>
+            <pre id="review-body"></pre>
+            <a id="authorize-comments" class="connect-button" href="/auth/atlassian?comments=1" hidden>Authorize Jira comments</a>
+            <label class="publish-confirmation"><input id="publish-confirmed" type="checkbox"><span id="publish-confirmation-label"></span></label>
+            <div class="dialog-actions"><button id="cancel-comment-review" class="history-button" type="button">Cancel review</button><button id="publish-comment" class="save-button" type="button" disabled>Publish to Jira</button></div>
+          </section>
+        </section>
+        <section id="local-history" class="local-history" aria-labelledby="history-heading">
+          <div class="journal-heading"><h3 id="history-heading">Activity history <span id="journal-count"></span></h3></div>
+          <ol id="note-journal" class="note-journal"></ol>
+        </section>
+        <section id="jira-panel" role="tabpanel" aria-labelledby="jira-tab" hidden>
+          <p id="jira-feedback" class="draft-feedback" role="status"></p>
+          <h3 class="jira-heading">Description</h3>
+          <div id="jira-description" class="jira-text"></div>
+          <h3 class="jira-heading">Recent comments</h3>
+          <ol id="jira-comments" class="jira-comments"></ol>
+          <button class="history-button" id="history-button" type="button">View status history</button>
+        <section class="history-section" id="history-section" hidden><h3>Status history</h3><ol id="history-list" class="history-list"></ol></section>
+        </section>
+      </div>
+    </dialog>
+
+    <dialog id="word-preview-dialog" class="ticket-dialog" aria-labelledby="word-preview-title">
+      <form method="dialog" class="dialog-header">
+        <div class="dialog-title-group"><p class="eyebrow" id="word-preview-key">DOCUMENTATION</p><h2 id="word-preview-title">Create local documentation draft</h2></div>
+        <button id="word-preview-close" class="icon-button" value="close" aria-label="Close automatic Word update">×</button>
+      </form>
+      <div class="dialog-body">
+        <p id="word-draft-selected" class="draft-feedback"></p>
+        <label class="field-label" for="word-draft-base">Guide</label>
+        <select id="word-draft-base" class="text-input"></select>
+        <div id="word-batch-fields" hidden><label class="field-label" for="word-batch-ticket">Ticket in batch</label><select id="word-batch-ticket" class="text-input"></select><p id="word-batch-progress" class="draft-feedback" role="status"></p></div>
+        <section class="word-jira-source" aria-labelledby="word-jira-source-heading" hidden>
+          <h3 id="word-jira-source-heading">Jira source</h3>
+          <p id="word-jira-summary"></p>
+          <div id="word-jira-description" class="jira-text">Loading Jira description…</div>
+          <p id="word-source-feedback" class="draft-feedback" role="status"></p>
+        </section>
+        <div id="word-upload-source">
+          <label class="field-label" for="word-document-file">Source Word document (.docx)</label>
+          <input id="word-document-file" class="text-input word-document-file" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+        </div>
+        <div hidden>
+          <div class="dialog-actions"><button id="word-inspect" class="history-button" type="button" disabled>Read document headings</button></div>
+          <fieldset class="word-mode-fieldset">
+            <legend class="field-label">Change type</legend>
+            <div class="word-mode-control" role="radiogroup" aria-label="Word change type">
+              <label><input id="word-mode-insert" name="word-change-mode" type="radio" value="insert" checked>Insert</label>
+              <label><input id="word-mode-update" name="word-change-mode" type="radio" value="update" disabled>Update</label>
+            </div>
+          </fieldset>
+          <label class="field-label" for="word-section-heading">Section heading</label>
+          <select id="word-section-heading" class="text-input" disabled><option value="">Choose a document first</option></select>
+          <label id="word-target-label" class="field-label" for="word-target-paragraph" hidden>Paragraph to update</label>
+          <select id="word-target-paragraph" class="text-input" hidden disabled></select>
+          <label id="word-paragraph-label" class="field-label" for="word-paragraph">Paragraph to add</label>
+          <textarea id="word-paragraph" class="text-input notes-input" rows="5" maxlength="4000" placeholder="Enter one paragraph" disabled></textarea>
+          <button id="word-preview-download" class="save-button" type="button" disabled>Download tracked review copy</button>
+        </div>
+        <p id="word-preview-feedback" class="draft-feedback" role="status" aria-live="polite"></p>
+        <div class="dialog-actions"><button id="word-create-local-draft" class="save-button" type="button" disabled>Create draft</button></div>
+      </div>
+    </dialog>
+  </body>
+</html>

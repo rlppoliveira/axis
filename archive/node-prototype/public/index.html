@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="pt-PT">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbit · Workspace de demonstração</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Orbit início"><span class="brand-icon">o</span> orbit<span class="brand-point">.</span></a>
+    <div class="workspace"><span class="workspace-icon">A</span><div>Aurora workspace<small>Empresa fictícia</small></div></div>
+    <p class="nav-label">WORKSPACE</p>
+    <nav aria-label="Navegação principal"><button class="nav active" data-view="issues"><span>▦</span> Os meus tickets <b id="nav-count">0</b></button><button class="nav" data-view="watched"><span>☆</span> A acompanhar</button><button class="nav" data-view="documentation"><span>▤</span> Documentação <b id="doc-count">0</b></button></nav>
+    <div class="sidebar-bottom"><div class="demo-card"><strong>Um espaço para experimentar</strong><p>Todos os projetos, pessoas e tickets são fictícios.</p><span class="demo-pill">MODO DEMONSTRAÇÃO</span></div><div class="profile"><span class="avatar">AM</span><div>Alex Martins<small>Analista de negócio · demo</small></div></div></div>
+  </aside>
+  <main>
+    <header class="topbar"><span>Workspace <span class="slash">/</span> <strong id="breadcrumb">Os meus tickets</strong></span><a class="button subtle" href="/api/export" download>Exportar dados</a></header>
+    <div class="content">
+      <div class="page-heading"><div><p class="eyebrow">ACOMPANHAMENTO DE TRABALHO</p><h1 id="page-title">Tudo o que precisa de avançar.</h1><p class="subtitle" id="page-subtitle">Acompanhe os tickets, organize as notas e prepare o próximo passo.</p></div><span class="connection"><i></i> Demonstração local</span></div>
+      <div class="notice"><span class="notice-icon">i</span><p><strong>Continue a trabalhar, mesmo sem Atlassian.</strong> As alterações ficam neste computador. Comentários e mudanças de estado são simulações.</p></div>
+      <section class="metrics" aria-label="Resumo dos tickets" id="metrics"></section>
+      <section class="work-panel"><div class="panel-heading"><div><h2 id="list-title">Os meus tickets</h2><span id="result-count" class="muted"></span></div><label class="search"><span>⌕</span><input id="search" type="search" placeholder="Pesquisar por chave ou título…" aria-label="Pesquisar tickets"></label></div>
+        <div class="filters"><label>Projeto<select id="project"><option value="">Todos os projetos</option></select></label><label>Estado<select id="status"><option value="">Todos os estados</option></select></label><label>Visibilidade<select id="scope"><option value="mine">Os meus tickets</option><option value="everyone">Toda a equipa</option></select></label><button class="text-button" id="clear-filters">Limpar filtros</button></div>
+        <div class="table-scroll"><table><thead><tr><th>Ticket</th><th>Estado</th><th>Prioridade</th><th>Responsável</th><th>Seguimento</th><th><span class="sr-only">Abrir</span></th></tr></thead><tbody id="ticket-rows"></tbody></table></div><div id="empty" class="empty" hidden>Nenhum ticket corresponde aos filtros.</div>
+        <div class="table-footer"><span id="footer-count"></span><span>Dados fictícios · guardados neste computador</span></div>
+      </section>
+      <p class="footnote">O seu espaço de preparação: observar, registar e decidir o próximo passo.</p>
+    </div>
+  </main>
+  <dialog id="detail"><div id="detail-content"></div></dialog>
+  <dialog id="review"><div class="review-content"><p class="eyebrow">REVISÃO DA SIMULAÇÃO</p><h2>Confirmar este comentário?</h2><p class="muted">Será adicionado apenas aos dados fictícios deste computador.</p><pre id="review-body"></pre><p id="review-status"></p><div class="actions"><button id="cancel-review" class="button">Voltar ao rascunho</button><button id="confirm-review" class="button primary">Confirmar simulação</button></div></div></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+</body></html>
