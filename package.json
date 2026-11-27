@@ -7,8 +7,8 @@
     "check": "node --check static/app.js",
     "test": "node --test tests/frontend.test.cjs",
     "vendor": "node scripts/vendor-assets.cjs",
-    "format": "prettier --write static/app.js static/style.css templates/index.html scripts/*.cjs tests/*.cjs package.json",
-    "format:check": "prettier --check static/app.js static/style.css templates/index.html scripts/*.cjs tests/*.cjs package.json"
+    "format": "node scripts/format.cjs",
+    "format:check": "node scripts/format.cjs --check"
   },
   "devDependencies": {
     "dompurify": "3.5.0",

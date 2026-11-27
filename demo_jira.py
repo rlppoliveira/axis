@@ -415,21 +415,42 @@ def jira_api_get(path, params=None):
     edit = re.fullmatch(r"issue/([A-Z][A-Z0-9_]*-\d+)/editmeta", path)
     if edit:
         _issue(state, edit[1])
+
         def field(name, kind, required=False, values=None):
-            value = {"name": name, "schema": {"type": kind}, "required": required, "operations": ["set"]}
+            value = {
+                "name": name,
+                "schema": {"type": kind},
+                "required": required,
+                "operations": ["set"],
+            }
             if values is not None:
                 value["allowedValues"] = values
             return value
-        return {"fields": {
-            "summary": field("Summary", "string", True),
-            "description": {**field("Description", "string"), "schema": {"type": "string", "system": "description"}},
-            "assignee": field("Assignee", "user", values=state["people"]),
-            "reporter": field("Reporter", "user", True, state["people"]),
-            "customfield_10127": field("BA", "user", values=state["people"]),
-            "priority": field("Priority", "priority", values=[{"id": name, "name": name} for name in ["Low", "Medium", "High"]]),
-            "labels": {**field("Labels", "array"), "schema": {"type": "array", "items": "string"}},
-            "duedate": field("Due date", "date"),
-        }}
+
+        return {
+            "fields": {
+                "summary": field("Summary", "string", True),
+                "description": {
+                    **field("Description", "string"),
+                    "schema": {"type": "string", "system": "description"},
+                },
+                "assignee": field("Assignee", "user", values=state["people"]),
+                "reporter": field("Reporter", "user", True, state["people"]),
+                "customfield_10127": field("BA", "user", values=state["people"]),
+                "priority": field(
+                    "Priority",
+                    "priority",
+                    values=[
+                        {"id": name, "name": name} for name in ["Low", "Medium", "High"]
+                    ],
+                ),
+                "labels": {
+                    **field("Labels", "array"),
+                    "schema": {"type": "array", "items": "string"},
+                },
+                "duedate": field("Due date", "date"),
+            }
+        }
     if path == "myself":
         return deepcopy(VIEWER)
     if path == "mypermissions":
@@ -544,20 +565,60 @@ def jira_api_post_comment(issue_key, body):
 
 def jira_api_edit_issue(issue_key, fields):
     metadata = jira_api_get(f"issue/{issue_key}/editmeta")["fields"]
+
     def edit(issue):
+        changes = []
+
+        def display(value):
+            if isinstance(value, dict):
+                return value.get("displayName") or value.get("name") or _text(value)
+            if isinstance(value, list):
+                return ", ".join(str(item) for item in value)
+            return "" if value is None else str(value)
+
         for key, value in fields.items():
             if key not in metadata:
                 raise RuntimeError("This field is not editable.")
             choices = metadata[key].get("allowedValues")
             if value is not None and choices:
-                identity = "accountId" if metadata[key]["schema"]["type"] == "user" else "id"
-                value = next((choice for choice in choices if choice.get(identity) == value.get(identity)), None)
+                identity = (
+                    "accountId" if metadata[key]["schema"]["type"] == "user" else "id"
+                )
+                value = next(
+                    (
+                        choice
+                        for choice in choices
+                        if choice.get(identity) == value.get(identity)
+                    ),
+                    None,
+                )
                 if value is None:
                     raise RuntimeError("The selected value is not available.")
+            previous = issue["fields"].get(key)
+            if previous != value:
+                changes.append(
+                    {
+                        "field": key,
+                        "fromString": display(previous),
+                        "toString": display(value),
+                    }
+                )
             issue["fields"][key] = deepcopy(value)
         issue["fields"]["updated"] = datetime.now(timezone.utc).isoformat()
+        if changes:
+            issue["history"].append(
+                {
+                    "id": uuid4().hex,
+                    "created": issue["fields"]["updated"],
+                    "author": deepcopy(VIEWER),
+                    "items": changes,
+                }
+            )
         if "description" in fields:
-            issue["renderedFields"]["description"] = '<p>' + escape(_text(fields["description"])) + '</p>'
+            issue["renderedFields"]["description"] = (
+                "<p>" + escape(_text(fields["description"])) + "</p>"
+            )
+
     _write(issue_key, edit)
 
 

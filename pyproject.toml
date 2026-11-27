@@ -1,0 +1,9 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+extend-exclude = ["archive", "local-data", "node_modules", ".venv", "static/vendor"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

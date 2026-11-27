@@ -1,6 +1,7 @@
 """Isolated loopback server for frontend integration tests; never uses user data."""
 
 import os
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -20,7 +21,44 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
     from werkzeug.serving import make_server
     from unittest.mock import patch
 
-    with patch("requests.sessions.Session.request", side_effect=AssertionError("External network disabled")):
+    def local_model_fixture(url, **kwargs):
+        assert url == app.LOCAL_OLLAMA_CHAT_URL
+        payload = kwargs["json"]
+        assert isinstance(payload.get("format"), dict)
+        context = json.loads(payload["messages"][1]["content"])
+        sources = context["sources"]
+        result = {
+            "proposal": "Review the ticket scope with the team.",
+            "reason": "Suggested next step for human review.",
+            "evidence": [
+                {"sourceId": sources[0]["id"], "quote": sources[0]["text"][:80]}
+            ]
+            if sources and sources[0]["text"]
+            else [],
+        }
+        if context["action"] == "Status change":
+            transitions = json.loads(
+                next(
+                    source["text"]
+                    for source in sources
+                    if source["id"] == "jira-transitions"
+                )
+            )["transitions"]
+            result["transitionId"] = transitions[0]["id"]
+        response = app.requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {"message": {"content": json.dumps(result)}}
+        ).encode()
+        return response
+
+    with (
+        patch(
+            "requests.sessions.Session.request",
+            side_effect=AssertionError("External network disabled"),
+        ),
+        patch.object(app.requests, "post", side_effect=local_model_fixture),
+    ):
         server = make_server("127.0.0.1", 0, app.app)
         print(f"http://127.0.0.1:{server.server_port}", flush=True)
         server.serve_forever()

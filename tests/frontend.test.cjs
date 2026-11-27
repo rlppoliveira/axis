@@ -89,7 +89,9 @@ test(
     });
     t.after(() => dom.window.close());
     const w = dom.window;
+    const panelRequests = [];
     w.fetch = (url, options) => {
+      panelRequests.push(String(url));
       const promise = request(url, options);
       pending.add(promise);
       promise.finally(() => pending.delete(promise));
@@ -116,7 +118,21 @@ test(
     w.eval(
       readFileSync(path.join(root, "static/vendor/purify.min.js"), "utf8"),
     );
-    w.eval(readFileSync(path.join(root, "static/app.js"), "utf8"));
+    w.eval(
+      readFileSync(path.join(root, "static/app.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/ticket-panel.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/jira-core.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/personal-workspace.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/docs-activity.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/related-context.js"), "utf8") +
+        "\n" +
+        readFileSync(path.join(root, "static/intelligence.js"), "utf8"),
+    );
     await until(
       () => !$("#refresh-button").disabled,
       "Initial issue loading did not complete",
@@ -167,12 +183,70 @@ test(
       () => $("#jira-quick-feedback").textContent === "",
       "Ticket details did not load",
     );
-    const detailsText = $("#jira-quick-overview").textContent;
+    assert.equal(w.document.querySelectorAll("[data-quick-tab]").length, 7);
+    assert.ok($(".ticket-persistent-header").contains($("#jira-quick-title")));
+    assert.ok($(".ticket-persistent-header").contains($(".quick-tabs")));
+    assert.equal($('[name="ai-source"][value="notes"]').checked, false);
+    assert.equal(
+      panelRequests.some((url) =>
+        /ORBIT-102\/(notes|history)|section=comments|ai-proposal/.test(url),
+      ),
+      false,
+    );
+    await w.loadSelectedPanel("notes");
+    $("#quick-note-body").value = "Autosaved private draft";
+    $("#quick-note-body").dispatchEvent(new w.Event("input"));
+    await until(
+      () =>
+        $("#personal-draft-status").textContent.includes("draft saved locally"),
+      "Autosave failed",
+    );
+    const autosaved = await (
+      await request("/api/issues/ORBIT-102/note-draft")
+    ).json();
+    assert.equal(autosaved.draft.body, "Autosaved private draft");
+    $("#quick-note-body").value = "";
+    $("#quick-note-body").dispatchEvent(new w.Event("input"));
+    await until(
+      () => $("#personal-draft-status").textContent.includes("draft cleared"),
+      "Draft clear failed",
+    );
+
+    const noteRequestCount = panelRequests.filter((url) =>
+      url.endsWith("/ORBIT-102/notes"),
+    ).length;
+    await w.loadSelectedPanel("notes");
+    assert.equal(
+      panelRequests.filter((url) => url.endsWith("/ORBIT-102/notes")).length,
+      noteRequestCount,
+    );
+    $("#ticket-panel-resizer").dispatchEvent(
+      new w.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+    );
+    assert.ok(w.document.body.style.getPropertyValue("--ticket-panel-width"));
+    assert.match($("#ticket-header-meta").textContent, /Assignee/);
+    assert.match($("#ticket-data-mode").textContent, /Demo/);
+    assert.equal($(".quick-more-details"), null);
+    assert.equal($("#jira-quick-overview").hidden, true);
     await until(
       () => $("#jira-quick-hierarchy .relationship-row"),
       "Relationships did not load",
     );
     assert.match($("#jira-quick-hierarchy").textContent, /Parent/);
+    const relatedLink = $("#jira-quick-hierarchy [data-related-ticket]");
+    const relatedKey = relatedLink.dataset.relatedTicket;
+    relatedLink.click();
+    assert.equal($("#jira-quick-key").textContent, relatedKey);
+    assert.equal($("#ticket-back").hidden, false);
+    $("#ticket-back").click();
+    assert.equal($("#jira-quick-key").textContent, "ORBIT-102");
+    await until(
+      () =>
+        $("#jira-quick-feedback").textContent === "" &&
+        $("#jira-quick-hierarchy .relationship-row"),
+      "Return to original ticket failed",
+    );
+
     const relation = {
       key: "DEMO-1",
       summary: "<script>test</script>",
@@ -195,26 +269,15 @@ test(
       "0",
     );
     assert.match($("#jira-quick-hierarchy").textContent, /No relationships/);
-    for (const label of [
-      "Reporter",
-      "Project",
-      "Issue type",
-      "Sprint",
-      "Labels",
-      "Created",
-      "Updated",
-    ])
-      assert.ok(detailsText.includes(label));
-    assert.match(detailsText, /ORBIT/);
-    assert.match(detailsText, /Sprint Demo 24/);
-    assert.match(detailsText, /Due dateNot set/);
-    assert.match(detailsText, /ResolutionUnresolved/);
+    assert.equal($(".activity-filters #activity-refresh"), null);
+    assert.ok($(".activity-toolbar #activity-refresh"));
     w.renderIssueOverview(
       "#jira-quick-overview",
       { ...sample, dueDate: "2026-12-31" },
       true,
     );
-    assert.match($("#jira-quick-overview").textContent, /Due date2026-12-31/);
+    assert.equal($(".quick-more-details"), null);
+    assert.equal($("#jira-quick-overview").hidden, true);
     $('[data-quick-tab="activity"]').click();
     assert.equal($('[data-quick-panel="activity"]').hidden, false);
     $('[data-quick-tab="notes"]').click();
@@ -227,6 +290,17 @@ test(
       "Side panel note did not save",
     );
     assert.match($("#quick-notes").textContent, /Side panel private note/);
+    $("#personal-note-search").value = "nonexistent-123";
+    $("#personal-note-search").dispatchEvent(new w.Event("input"));
+    assert.match($("#quick-notes").textContent, /No matching private notes/);
+    $("#personal-note-search").value = "";
+    $("#personal-note-search").dispatchEvent(new w.Event("input"));
+    $('#quick-notes [data-personal-action="pin"]').click();
+    await until(
+      () => $("#quick-notes").textContent.includes("Pinned"),
+      "Note was not pinned",
+    );
+
     $('#quick-notes [data-note-action="edit"]').click();
     $("#quick-notes textarea").value = "Updated private note";
     $('#quick-notes [data-note-action="save"]').click();
@@ -299,8 +373,35 @@ test(
     );
     assert.equal($("#jira-quick-status").textContent, "Groomed");
     $('[data-quick-tab="notes"]').click();
+    await w.loadSelectedPanel("comments");
+    $("#comment-search").value = "no-matching-comment-987";
+    $("#comment-search").dispatchEvent(new w.Event("input"));
+    assert.match($("#jira-quick-comments").textContent, /No matching comments/);
+    $("#comment-search").value = "";
+    $("#comment-search").dispatchEvent(new w.Event("input"));
+
+    w.switchQuickTab("comments");
     $("#quick-comment-body").value = "Comment from docked panel";
+    $("#panel-save-comment-draft").click();
+    await until(
+      () =>
+        $("#quick-action-feedback").textContent.includes("Draft saved locally"),
+      "Local comment draft was not saved",
+    );
+    assert.match(
+      $("#panel-comment-drafts").textContent,
+      /Comment from docked panel/,
+    );
+
     $("#quick-comment-review").click();
+    await until(
+      () => !$("#quick-comment-preview").hidden,
+      "Comment review did not appear",
+    );
+    assert.equal($("#quick-comment-publish").disabled, true);
+    $("#quick-comment-confirm").checked = true;
+    $("#quick-comment-confirm").dispatchEvent(new w.Event("change"));
+    $("#quick-comment-publish").click();
     await until(
       () =>
         $("#quick-action-feedback").textContent.includes("Comment simulated"),
@@ -309,6 +410,235 @@ test(
     assert.match(
       $("#jira-quick-comments").textContent,
       /Comment from docked panel/,
+    );
+    const proposedRelation = await w.draftRequest(
+      "/api/issues/ORBIT-103/context",
+      "POST",
+      {
+        kind: "Email",
+        title: "Shared email for UI",
+        url: "https://example.com/mail/ui",
+        state: "suggested",
+      },
+    );
+    const proposedId = proposedRelation.items.find(
+      (item) => item.title === "Shared email for UI",
+    ).id;
+    await w.loadSelectedPanel("related");
+    assert.match($("#related-list").textContent, /Related Emails/);
+    $(
+      `[data-context-id="${proposedId}"] [data-relation-decision="confirmed"]`,
+    ).click();
+    await until(
+      () => !$(`[data-context-id="${proposedId}"] [data-relation-decision]`),
+      "Relationship was not accepted",
+    );
+    $("#related-search").value = "unmatched-query-456";
+    $("#related-search").dispatchEvent(new w.Event("input"));
+    assert.doesNotMatch($("#related-list").textContent, /Shared email for UI/);
+    $("#related-search").value = "";
+    $("#related-search").dispatchEvent(new w.Event("input"));
+    await w.loadContextIntegrations();
+    assert.match($("#integration-state-list").textContent, /Unavailable/);
+    const blockedRelation = await w.draftRequest(
+      "/api/issues/ORBIT-103/context",
+      "POST",
+      { kind: "Decision", title: "Unconfirmed decision", state: "suggested" },
+    );
+    const privateReferenceNote = await w.draftRequest(
+      "/api/issues/ORBIT-103/notes",
+      "POST",
+      { body: "Never include this private note automatically" },
+    );
+    await w.draftRequest("/api/issues/ORBIT-103/context", "POST", {
+      noteId: privateReferenceNote.note.id,
+    });
+    const beforeAI = panelRequests.filter((url) =>
+      url.endsWith("/ai-proposal"),
+    ).length;
+    await w.loadSelectedPanel("ai");
+    assert.equal(
+      panelRequests.filter((url) => url.endsWith("/ai-proposal")).length,
+      beforeAI,
+    );
+    for (const input of w.document.querySelectorAll('[name="ai-source"]'))
+      input.checked =
+        input.value === "description" || input.value === "related";
+    $("#ticket-ai-action").value = "Draft Jira Comment";
+    $("#ai-preview").click();
+    await until(
+      () => !$("#ai-context-preview").hidden,
+      "Context preview missing",
+    );
+    assert.doesNotMatch(
+      $("#ai-context-preview").textContent,
+      /Never include this private note|Unconfirmed decision/,
+    );
+    assert.equal(
+      panelRequests.filter((url) => url.endsWith("/ai-proposal")).length,
+      beforeAI,
+    );
+    $("#ticket-ai-form").dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () =>
+        !$("#ticket-ai-result").hidden &&
+        $("#quick-action-feedback").textContent.includes("saved for review"),
+      "AI generation failed",
+    );
+    assert.match($("#ai-reason").textContent, /human review/);
+    assert.match($("#ai-sources").textContent, /description/);
+    assert.equal($("#ai-prepare").disabled, true);
+    $("#ai-approval").checked = true;
+    $("#ai-approval").dispatchEvent(new w.Event("change"));
+    $("#ai-approve").click();
+    await until(
+      () =>
+        $("#quick-action-feedback").textContent.includes("Proposal approved"),
+      "AI approval failed",
+    );
+    $("#ticket-ai-text").value += " Check acceptance criteria.";
+    $("#ticket-ai-text").dispatchEvent(new w.Event("input"));
+    assert.equal(
+      $("#ai-prepare").disabled,
+      true,
+      "Editing must invalidate approval",
+    );
+    $("#ai-save").click();
+    await until(
+      () => $("#quick-action-feedback").textContent.includes("Proposal draft"),
+      "AI edit not saved",
+    );
+    $("#ai-approval").checked = true;
+    $("#ai-approval").dispatchEvent(new w.Event("change"));
+    $("#ai-approve").click();
+    await until(
+      () =>
+        $("#quick-action-feedback").textContent.includes("Proposal approved"),
+      "AI edited approval failed",
+    );
+    $("#ai-prepare").click();
+    await until(
+      () => !$("#ai-publication-review").hidden,
+      "AI final publication review missing",
+    );
+    assert.equal($("#ai-publish").disabled, true);
+    assert.match($("#ai-publication-description").textContent, /ORBIT-103/);
+    $("#ai-publish-confirm").checked = true;
+    $("#ai-publish-confirm").dispatchEvent(new w.Event("change"));
+    $("#ai-publish").click();
+    await until(
+      () =>
+        $("#quick-action-feedback").textContent.includes(
+          "Approved comment simulated",
+        ),
+      "AI approved publication failed",
+    );
+    assert.match($("#ai-proposal-meta").textContent, /published/);
+    assert.equal($("#ai-prepare").disabled, true);
+    const publishedAI = await w.draftRequest("/api/issues/ORBIT-103/comments");
+    assert.match(JSON.stringify(publishedAI), /Check acceptance criteria/);
+    for (const action of ["Improve Description", "Status change"]) {
+      $("#ticket-ai-action").value = action;
+      $("#ticket-ai-form").dispatchEvent(
+        new w.Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await until(
+        () =>
+          $("#quick-action-feedback").textContent.includes("saved for review"),
+        "Handoff proposal missing",
+      );
+      $("#ai-approval").checked = true;
+      $("#ai-approval").dispatchEvent(new w.Event("change"));
+      $("#ai-approve").click();
+      await until(
+        () =>
+          $("#quick-action-feedback").textContent.includes("Proposal approved"),
+        "Handoff approval missing",
+      );
+      $("#ai-prepare").click();
+      if (action === "Improve Description") {
+        await until(
+          () =>
+            $("#quick-action-feedback").textContent.includes(
+              "Description prepared",
+            ),
+          "Description handoff failed",
+        );
+        assert.match(
+          $('[data-edit-field="description"]').value,
+          /Review the ticket scope/,
+        );
+        $("#quick-edit-form").dispatchEvent(
+          new w.Event("submit", { bubbles: true, cancelable: true }),
+        );
+        await until(
+          () => !$("#quick-edit-preview").hidden,
+          "Description review missing",
+        );
+        $("#quick-edit-confirm").checked = true;
+        $("#quick-edit-confirm").dispatchEvent(new w.Event("change"));
+        $("#quick-edit-save").click();
+        await until(
+          () =>
+            $("#quick-action-feedback").textContent.includes(
+              "Field changes saved",
+            ),
+          "Description apply failed",
+        );
+      } else {
+        await until(
+          () => !$("#quick-transition-preview").hidden,
+          "Status handoff review missing",
+        );
+        assert.equal($("#quick-transition-save").disabled, true);
+        $("#quick-transition-confirm").checked = true;
+        $("#quick-transition-confirm").dispatchEvent(new w.Event("change"));
+        $("#quick-transition-save").click();
+        await until(
+          () =>
+            $("#quick-action-feedback").textContent.includes(
+              "Status simulated",
+            ),
+          "Status apply failed",
+        );
+      }
+    }
+    $("#ticket-ai-text").value = "";
+    await w.draftRequest("/api/issues/ORBIT-103/context", "POST", {
+      kind: "Word document",
+      title: "UI documentation reference",
+      url: "https://example.com/spec",
+    });
+    await w.loadSelectedPanel("documentation");
+    assert.match(
+      $("#ticket-documentation-list").textContent,
+      /UI documentation reference/,
+    );
+    const docForm = $("[data-doc-review]");
+    docForm.elements.status.value = "Draft";
+    docForm.elements.version.value = "0.1";
+    docForm.dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () =>
+        $("#quick-action-feedback").textContent.includes(
+          "Review metadata saved",
+        ),
+      "Document review did not save",
+    );
+    await w.loadSelectedPanel("activity");
+    assert.match(
+      $("#ticket-activity-timeline").textContent,
+      /Documentation metadata updated/,
+    );
+    $("#activity-source").value = "Jira";
+    $("#activity-source").dispatchEvent(new w.Event("input"));
+    assert.doesNotMatch(
+      $("#ticket-activity-timeline").textContent,
+      /Documentation metadata updated/,
     );
     w.closeJiraQuickView();
     extraIssues = [

@@ -1,0 +1,6 @@
+archive/
+local-data/
+node_modules/
+.venv/
+static/vendor/
+package-lock.json

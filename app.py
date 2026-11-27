@@ -280,6 +280,35 @@ def get_db():
         connection.rollback()
         connection.close()
         raise
+    note_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(personal_notes)")
+    }
+    if "pinned" not in note_columns:
+        connection.execute(
+            "ALTER TABLE personal_notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+        )
+    if "tags" not in note_columns:
+        connection.execute(
+            "ALTER TABLE personal_notes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"
+        )
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS personal_note_versions (note_id INTEGER NOT NULL, issue_key TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL, pinned INTEGER NOT NULL, saved_at TEXT NOT NULL, PRIMARY KEY(note_id,version));
+        CREATE TRIGGER IF NOT EXISTS preserve_personal_note_version BEFORE UPDATE ON personal_notes
+        BEGIN INSERT OR IGNORE INTO personal_note_versions VALUES(OLD.id,OLD.issue_key,OLD.version,OLD.body,OLD.tags,OLD.pinned,OLD.updated_at); END;
+        CREATE TRIGGER IF NOT EXISTS delete_personal_note_versions AFTER DELETE ON personal_notes
+        BEGIN DELETE FROM personal_note_versions WHERE note_id=OLD.id AND issue_key=OLD.issue_key; END;
+        CREATE TABLE IF NOT EXISTS personal_note_drafts (issue_key TEXT PRIMARY KEY, body TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL);
+    """)
+    connection.commit()
+    from docs_activity import initialize
+
+    initialize(connection)
+    from related_context import initialize as initialize_context
+
+    initialize_context(connection)
+    from intelligence import initialize as initialize_intelligence
+
+    initialize_intelligence(connection)
     return connection
 
 
@@ -542,7 +571,11 @@ def issue_properties(fields):
         "resolution": (fields.get("resolution") or {}).get("name") or "Unresolved",
         "labels": fields.get("labels") or [],
         "sprints": [
-            {"id": sprint.get("id"), "name": sprint.get("name") or "", "state": sprint.get("state") or ""}
+            {
+                "id": sprint.get("id"),
+                "name": sprint.get("name") or "",
+                "state": sprint.get("state") or "",
+            }
             for sprint in fields.get(SPRINT_FIELD_ID) or []
             if isinstance(sprint, dict)
         ],
@@ -4240,7 +4273,9 @@ def issue_transitions(issue_key):
                     "id": str(transition_id),
                     "name": transition.get("name", ""),
                     "toStatus": target,
-                    "statusCategory": ((transition.get("to") or {}).get("statusCategory") or {}).get("key", ""),
+                    "statusCategory": (
+                        (transition.get("to") or {}).get("statusCategory") or {}
+                    ).get("key", ""),
                 }
             )
     return jsonify({"transitions": transitions})
@@ -4261,37 +4296,78 @@ def editable_issue(issue_key):
         if invalid:
             return invalid
     try:
-        permission = jira_api_get("mypermissions", {"issueKey": issue_key, "permissions": "EDIT_ISSUES"})
-        if not permission.get("permissions", {}).get("EDIT_ISSUES", {}).get("havePermission"):
+        permission = jira_api_get(
+            "mypermissions", {"issueKey": issue_key, "permissions": "EDIT_ISSUES"}
+        )
+        if (
+            not permission.get("permissions", {})
+            .get("EDIT_ISSUES", {})
+            .get("havePermission")
+        ):
             return jsonify({"error": "Your Jira account cannot edit this ticket."}), 403
         metadata = jira_api_get(f"issue/{quote(issue_key)}/editmeta").get("fields", {})
-        fields = {key: value for key, value in metadata.items() if "set" in value.get("operations", []) and key not in {"status", "comment"}}
-        current = jira_api_get(f"issue/{quote(issue_key)}", {"fields": ",".join(fields), "updateHistory": "false"}).get("fields", {})
+        fields = {
+            key: value
+            for key, value in metadata.items()
+            if "set" in value.get("operations", []) and key not in {"status", "comment"}
+        }
+        current = jira_api_get(
+            f"issue/{quote(issue_key)}",
+            {"fields": ",".join(fields), "updateHistory": "false"},
+        ).get("fields", {})
         writer = getattr(jira_provider, "jira_api_edit_issue", None)
         if request.method == "GET":
-            return jsonify({"fields": fields, "values": {key: current.get(key) for key in fields}, "canEdit": callable(writer), "demoMode": DEMO_MODE,
-                            "notice": "Edits are simulated locally." if DEMO_MODE else "Changes will be sent to Jira." if callable(writer) else "The Atlassian adapter does not support field editing yet."})
+            return jsonify(
+                {
+                    "fields": fields,
+                    "values": {key: current.get(key) for key in fields},
+                    "canEdit": callable(writer),
+                    "demoMode": DEMO_MODE,
+                    "notice": "Edits are simulated locally."
+                    if DEMO_MODE
+                    else "Changes will be sent to Jira."
+                    if callable(writer)
+                    else "The Atlassian adapter does not support field editing yet.",
+                }
+            )
         data = request.get_json(silent=True) or {}
         changes = data.get("fields")
         original = data.get("original")
-        if data.get("confirmed") is not True or not isinstance(changes, dict) or not changes or not isinstance(original, dict):
-            return jsonify({"error": "Review and confirm the changed fields before saving."}), 400
+        if (
+            data.get("confirmed") is not True
+            or not isinstance(changes, dict)
+            or not changes
+            or not isinstance(original, dict)
+        ):
+            return jsonify(
+                {"error": "Review and confirm the changed fields before saving."}
+            ), 400
         for key, value in changes.items():
             if key not in fields:
-                return jsonify({"error": f"Field {key} is no longer editable. Reload the editor."}), 403
+                return jsonify(
+                    {"error": f"Field {key} is no longer editable. Reload the editor."}
+                ), 403
             if key not in original or current.get(key) != original[key]:
-                return jsonify({"error": "The ticket changed. Reload the editor before saving."}), 409
+                return jsonify(
+                    {"error": "The ticket changed. Reload the editor before saving."}
+                ), 409
             if fields[key].get("required") and value in (None, "", []):
-                return jsonify({"error": f"{fields[key].get('name', key)} is required."}), 400
+                return jsonify(
+                    {"error": f"{fields[key].get('name', key)} is required."}
+                ), 400
             schema = fields[key].get("schema", {})
             kind = schema.get("type")
-            rich = key in {"description", "environment"} or schema.get("custom", "").endswith(":textarea")
+            rich = key in {"description", "environment"} or schema.get(
+                "custom", ""
+            ).endswith(":textarea")
             if value is not None:
                 valid = True
                 if kind in {"date", "datetime"} or (kind == "string" and not rich):
                     valid = isinstance(value, str)
                 elif kind == "number":
-                    valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+                    valid = isinstance(value, (int, float)) and not isinstance(
+                        value, bool
+                    )
                 elif kind == "array":
                     valid = isinstance(value, list)
                     if valid and schema.get("items") == "string":
@@ -4299,14 +4375,18 @@ def editable_issue(issue_key):
                 elif kind == "user" or fields[key].get("allowedValues"):
                     valid = isinstance(value, dict)
                 if not valid:
-                    return jsonify({"error": f"Invalid value for {fields[key].get('name', key)}."}), 400
+                    return jsonify(
+                        {"error": f"Invalid value for {fields[key].get('name', key)}."}
+                    ), 400
                 if kind == "date" and value:
                     try:
                         date.fromisoformat(value)
                     except ValueError:
                         return jsonify({"error": "Invalid due date."}), 400
         if not callable(writer):
-            return jsonify({"error": "The Atlassian adapter does not support field editing yet."}), 503
+            return jsonify(
+                {"error": "The Atlassian adapter does not support field editing yet."}
+            ), 503
         writer(issue_key, changes)
         return jsonify({"saved": True, "demoMode": DEMO_MODE})
     except RuntimeError as error:
@@ -4772,6 +4852,9 @@ def publish_comment_draft(issue_key, draft_id):
                 "error": "The draft changed or publication is already in progress. Review its current status."
             }
         ), 409
+    invalid = check_intelligence_draft(issue_key, draft)
+    if invalid:
+        return invalid
     try:
         viewer = jira_api_get("myself")
     except RuntimeError as error:
@@ -5164,19 +5247,25 @@ def issue_jira_content(issue_key):
     invalid_key = require_issue_key(issue_key)
     if invalid_key:
         return invalid_key
+    acceptance_field = os.getenv("JIRA_ACCEPTANCE_CRITERIA_FIELD", "").strip()
+    if acceptance_field and not re.fullmatch(r"customfield_\d+", acceptance_field):
+        acceptance_field = ""
     try:
         detail = jira_api_get(
             f"issue/{quote(issue_key)}",
             {
-                "fields": f"description,attachment,summary,status,priority,created,updated,duedate,resolution,reporter,project,labels,issuetype,assignee,{BA_FIELD_ID},{SPRINT_FIELD_ID}",
+                "fields": f"description,attachment,summary,status,priority,created,updated,duedate,resolution,reporter,project,labels,issuetype,assignee,{BA_FIELD_ID},{SPRINT_FIELD_ID}"
+                + (f",{acceptance_field}" if acceptance_field else ""),
                 "expand": "renderedFields",
                 "updateHistory": "false",
             },
         )
-        comments = jira_api_get(
-            f"issue/{quote(issue_key)}/comment",
-            {"maxResults": 20, "orderBy": "-created", "expand": "renderedBody"},
-        )
+        comments = {"comments": [], "total": 0}
+        if request.args.get("section") != "overview":
+            comments = jira_api_get(
+                f"issue/{quote(issue_key)}/comment",
+                {"maxResults": 20, "orderBy": "-created", "expand": "renderedBody"},
+            )
     except RuntimeError as error:
         return jsonify({"error": str(error)}), 503
     return jsonify(
@@ -5188,6 +5277,9 @@ def issue_jira_content(issue_key):
                 **issue_properties(detail.get("fields") or {}),
             },
             "description": detail.get("fields", {}).get("description"),
+            "acceptanceCriteria": (detail.get("fields") or {}).get(acceptance_field)
+            if acceptance_field
+            else None,
             "descriptionHtml": (detail.get("renderedFields") or {}).get("description"),
             "attachments": [
                 {
@@ -5195,6 +5287,13 @@ def issue_jira_content(issue_key):
                     "filename": attachment.get("filename"),
                     "mimeType": attachment.get("mimeType"),
                     "size": attachment.get("size"),
+                    "author": (attachment.get("author") or {}).get(
+                        "displayName", "Unknown"
+                    ),
+                    "created": attachment.get("created"),
+                    "url": attachment.get("content")
+                    if re.match(r"^https?://", attachment.get("content") or "", re.I)
+                    else None,
                 }
                 for attachment in (detail.get("fields") or {}).get("attachment") or []
             ],
@@ -5211,6 +5310,53 @@ def issue_jira_content(issue_key):
                 for comment in comments.get("comments", [])
             ],
             "total": comments.get("total", 0),
+        }
+    )
+
+
+@app.get("/api/issues/<issue_key>/comments")
+def ticket_comments_page(issue_key):
+    invalid = require_issue_key(issue_key)
+    if invalid:
+        return invalid
+    try:
+        start = int(request.args.get("startAt", "0"))
+        if start < 0:
+            raise ValueError()
+        order = request.args.get("order", "newest")
+        if order not in {"newest", "oldest"}:
+            raise ValueError()
+    except ValueError:
+        return jsonify({"error": "Invalid comment pagination."}), 400
+    try:
+        result = jira_api_get(
+            f"issue/{quote(issue_key)}/comment",
+            {
+                "startAt": start,
+                "maxResults": 20,
+                "orderBy": "-created" if order == "newest" else "created",
+                "expand": "renderedBody",
+            },
+        )
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 503
+    comments = [
+        {
+            "id": item.get("id"),
+            "author": (item.get("author") or {}).get("displayName", "Unknown"),
+            "created": item.get("created"),
+            "updated": item.get("updated") or item.get("created"),
+            "body": item.get("body"),
+            "bodyHtml": item.get("renderedBody"),
+        }
+        for item in result.get("comments", [])
+    ]
+    return jsonify(
+        {
+            "comments": comments,
+            "total": result.get("total", len(comments)),
+            "startAt": start,
+            "capabilities": {"edit": False, "mentions": False, "upload": False},
         }
     )
 
@@ -5259,7 +5405,7 @@ def issue_hierarchy(issue_key):
     if invalid_key:
         return invalid_key
     try:
-        fields = f"summary,status,issuetype,assignee,reporter,project,labels,priority,created,updated,duedate,resolution,{BA_FIELD_ID},{SPRINT_FIELD_ID},parent,subtasks"
+        fields = f"summary,status,issuetype,assignee,reporter,project,labels,priority,created,updated,duedate,resolution,{BA_FIELD_ID},{SPRINT_FIELD_ID},parent,subtasks,issuelinks"
         detail = jira_api_get(
             f"issue/{quote(issue_key)}", {"fields": fields, "updateHistory": "false"}
         )
@@ -5283,6 +5429,20 @@ def issue_hierarchy(issue_key):
                 if selected_fields.get("parent")
                 else None,
                 "children": list(children.values()),
+                "links": [
+                    {
+                        "id": link.get("id"),
+                        "relationship": (link.get("type") or {}).get(
+                            "inward" if link.get("inwardIssue") else "outward",
+                            "Related",
+                        ),
+                        "issue": related_issue(
+                            link.get("inwardIssue") or link.get("outwardIssue")
+                        ),
+                    }
+                    for link in selected_fields.get("issuelinks", [])
+                    if link.get("inwardIssue") or link.get("outwardIssue")
+                ],
             }
         )
     except RuntimeError as error:
@@ -5372,6 +5532,265 @@ def issue_history(issue_key):
         }
     )
 
+
+RELATED_TYPES = {
+    "Functional Specification",
+    "Technical Specification",
+    "Deployment Documentation",
+    "Test Scenarios",
+    "Business Requirements",
+    "Release Notes",
+    "Email",
+    "ServiceNow ticket",
+    "Meeting transcript",
+    "Personal note",
+    "Decision",
+    "Word document",
+    "Confluence page",
+    "Follow-up",
+    "Task",
+}
+
+
+def record_axis_activity(issue_key, event_type, reference, value):
+    db = get_db()
+    try:
+        db.execute(
+            "INSERT INTO axis_activity(issue_key,event_type,actor,occurred_at,reference,new_value) VALUES(?,?,?,?,?,?)",
+            (
+                issue_key,
+                event_type,
+                "AXIS Intelligence",
+                datetime.now(timezone.utc).isoformat(),
+                reference,
+                value,
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+
+@app.route("/api/issues/<issue_key>/note-draft", methods=["GET", "PUT"])
+def personal_note_draft(issue_key):
+    invalid = require_issue_key(issue_key) or (
+        require_local_csrf() if request.method == "PUT" else None
+    )
+    if invalid:
+        return invalid
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT * FROM personal_note_drafts WHERE issue_key=?", (issue_key,)
+        ).fetchone()
+        if request.method == "PUT":
+            data = request.get_json(silent=True)
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("body"), str)
+                or len(data["body"]) > 4000
+                or type(data.get("version")) is not int
+            ):
+                return jsonify({"error": "Draft text and version are required."}), 400
+            if data["version"] != (row["version"] if row else 0):
+                return jsonify(
+                    {"error": "This draft changed elsewhere. Reload before saving."}
+                ), 409
+            now = datetime.now(timezone.utc).isoformat()
+            db.execute(
+                "INSERT INTO personal_note_drafts VALUES(?,?,?,?) ON CONFLICT(issue_key) DO UPDATE SET body=excluded.body, version=excluded.version, updated_at=excluded.updated_at",
+                (issue_key, data["body"], data["version"] + 1, now),
+            )
+            db.commit()
+            row = db.execute(
+                "SELECT * FROM personal_note_drafts WHERE issue_key=?", (issue_key,)
+            ).fetchone()
+        return jsonify({"draft": dict(row) if row else {"body": "", "version": 0}})
+    finally:
+        db.close()
+
+
+@app.get("/api/issues/<issue_key>/notes/<int:note_id>/versions")
+def personal_note_history(issue_key, note_id):
+    invalid = require_issue_key(issue_key)
+    if invalid:
+        return invalid
+    db = get_db()
+    try:
+        current = db.execute(
+            "SELECT * FROM personal_notes WHERE issue_key=? AND id=?",
+            (issue_key, note_id),
+        ).fetchone()
+        if not current:
+            return jsonify({"error": "Note not found."}), 404
+        history = [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM personal_note_versions WHERE issue_key=? AND note_id=? ORDER BY version DESC",
+                (issue_key, note_id),
+            )
+        ]
+        return jsonify(
+            {
+                "versions": [{**dict(current), "saved_at": current["updated_at"]}]
+                + history
+            }
+        )
+    finally:
+        db.close()
+
+
+@app.patch("/api/issues/<issue_key>/notes/<int:note_id>/metadata")
+def personal_note_metadata(issue_key, note_id):
+    invalid = require_issue_key(issue_key) or require_local_csrf()
+    if invalid:
+        return invalid
+    data = request.get_json(silent=True)
+    if (
+        not isinstance(data, dict)
+        or type(data.get("version")) is not int
+        or type(data.get("pinned")) is not bool
+        or not isinstance(data.get("tags"), list)
+        or len(data["tags"]) > 12
+        or any(not isinstance(tag, str) or len(tag) > 40 for tag in data["tags"])
+    ):
+        return jsonify({"error": "Invalid note metadata."}), 400
+    db = get_db()
+    try:
+        cursor = db.execute(
+            "UPDATE personal_notes SET pinned=?,tags=?,version=version+1,updated_at=? WHERE issue_key=? AND id=? AND version=?",
+            (
+                int(data["pinned"]),
+                json.dumps(
+                    sorted(set(tag.strip() for tag in data["tags"] if tag.strip()))
+                ),
+                datetime.now(timezone.utc).isoformat(),
+                issue_key,
+                note_id,
+                data["version"],
+            ),
+        )
+        if cursor.rowcount != 1:
+            return jsonify({"error": "Note changed. Reload before updating."}), 409
+        db.commit()
+        return jsonify({"saved": True})
+    finally:
+        db.close()
+
+
+@app.route("/api/health-rules", methods=["GET", "PUT"])
+def ticket_health_rules():
+    invalid = require_local_csrf() if request.method == "PUT" else None
+    if invalid:
+        return invalid
+    db = get_db()
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS health_settings (id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL)"
+        )
+        if request.method == "PUT":
+            data = request.get_json(silent=True)
+            if (
+                not isinstance(data, dict)
+                or type(data.get("staleDays")) is not int
+                or not 1 <= data["staleDays"] <= 365
+                or type(data.get("description")) is not bool
+                or type(data.get("acceptance")) is not bool
+            ):
+                return jsonify({"error": "Invalid health rules."}), 400
+            db.execute(
+                "INSERT INTO health_settings VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                (
+                    json.dumps(
+                        {k: data[k] for k in ("staleDays", "description", "acceptance")}
+                    ),
+                ),
+            )
+        db.commit()
+        row = db.execute("SELECT body FROM health_settings WHERE id=1").fetchone()
+        return jsonify(
+            {
+                "rules": json.loads(row["body"])
+                if row
+                else {"staleDays": 7, "description": True, "acceptance": True}
+            }
+        )
+    finally:
+        db.close()
+
+
+@app.get("/api/issues/<issue_key>/health")
+def ticket_health_result(issue_key):
+    from ticket_health import evaluate_health
+
+    invalid = require_issue_key(issue_key)
+    if invalid:
+        return invalid
+    rules = ticket_health_rules().get_json()["rules"]
+    acceptance = os.getenv("JIRA_ACCEPTANCE_CRITERIA_FIELD", "")
+    if not re.fullmatch(r"customfield_\d+", acceptance):
+        acceptance = ""
+    try:
+        detail = jira_api_get(
+            f"issue/{quote(issue_key)}",
+            {
+                "fields": "description,assignee,updated,status,issuelinks"
+                + (f",{acceptance}" if acceptance else "")
+            },
+        )
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 503
+    fields = detail.get("fields", {})
+    fields["_acceptance"] = fields.get(acceptance)
+    fields["description"] = jira_description_text(fields.get("description"))
+    db = get_db()
+    try:
+        tracking = db.execute(
+            "SELECT * FROM ticket_tracking WHERE issue_key=?", (issue_key,)
+        ).fetchone()
+        documentation = db.execute(
+            "SELECT * FROM documentation_queue WHERE issue_key=?", (issue_key,)
+        ).fetchone()
+        return jsonify(
+            evaluate_health(
+                fields,
+                dict(tracking) if tracking else {},
+                dict(documentation) if documentation else {},
+                rules,
+            )
+        )
+    finally:
+        db.close()
+
+
+@app.get("/api/notes")
+def shared_private_notes():
+    db = get_db()
+    try:
+        keys = [
+            row[0]
+            for row in db.execute("SELECT DISTINCT issue_key FROM personal_notes")
+        ]
+    finally:
+        db.close()
+    return jsonify(
+        {
+            "notes": [note for key in keys for note in notes_for_issue(key)],
+            "visibility": "private",
+            "storage": "local",
+        }
+    )
+
+
+from docs_activity import register as register_docs_activity
+
+register_docs_activity(app, globals())
+from related_context import register as register_related_context
+
+register_related_context(app, globals())
+from intelligence import register as register_intelligence
+
+register_intelligence(app, globals())
 
 if __name__ == "__main__":
     print(

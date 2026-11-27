@@ -19,6 +19,30 @@
       defer
     ></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    <script
+      src="{{ url_for('static', filename='ticket-panel.js') }}"
+      defer
+    ></script>
+    <script
+      src="{{ url_for('static', filename='jira-core.js') }}"
+      defer
+    ></script>
+    <script
+      src="{{ url_for('static', filename='personal-workspace.js') }}"
+      defer
+    ></script>
+    <script
+      src="{{ url_for('static', filename='docs-activity.js') }}"
+      defer
+    ></script>
+    <script
+      src="{{ url_for('static', filename='related-context.js') }}"
+      defer
+    ></script>
+    <script
+      defer
+      src="{{ url_for('static', filename='intelligence.js') }}"
+    ></script>
   </head>
   <body>
     <header class="topbar">
@@ -563,11 +587,27 @@
           <button type="button" data-quick-tab="overview" aria-pressed="true">
             Overview
           </button>
-          <button type="button" data-quick-tab="activity" aria-pressed="false">
-            Activity
+          <button type="button" data-quick-tab="comments" aria-pressed="false">
+            Comments
+          </button>
+          <button type="button" data-quick-tab="related" aria-pressed="false">
+            Related
           </button>
           <button type="button" data-quick-tab="notes" aria-pressed="false">
             Notes
+          </button>
+          <button
+            type="button"
+            data-quick-tab="documentation"
+            aria-pressed="false"
+          >
+            Docs
+          </button>
+          <button type="button" data-quick-tab="activity" aria-pressed="false">
+            Activity
+          </button>
+          <button type="button" data-quick-tab="ai" aria-pressed="false">
+            AI
           </button>
         </nav>
         <p id="quick-action-feedback" role="status"></p>
@@ -591,6 +631,10 @@
             <div id="jira-quick-description" class="jira-text"></div>
           </section>
         </div>
+        <section id="ticket-acceptance" class="quick-view-section" hidden>
+          <h3>Acceptance criteria</h3>
+          <div id="ticket-acceptance-content" class="jira-text"></div>
+        </section>
         <div data-quick-panel="activity" hidden>
           <section id="quick-comment-composer" class="quick-view-section">
             <textarea
@@ -618,6 +662,80 @@
             <ol id="jira-quick-history" class="history-list"></ol>
           </section>
         </div>
+        <section data-quick-panel="comments" hidden></section>
+        <section data-quick-panel="related" hidden>
+          <h3>Related context</h3>
+          <p class="panel-hint">
+            References saved locally for this ticket. External sources are not
+            synchronized.
+          </p>
+          <form id="related-form" class="panel-form">
+            <label
+              >Type<select id="related-type" class="text-input">
+                <option>Email</option>
+                <option>ServiceNow ticket</option>
+                <option>Meeting transcript</option>
+                <option>Personal note</option>
+                <option>Decision</option>
+                <option>Word document</option>
+                <option>Confluence page</option>
+                <option>Functional Specification</option>
+                <option>Technical Specification</option>
+                <option>Deployment Documentation</option>
+                <option>Test Scenarios</option>
+                <option>Business Requirements</option>
+                <option>Release Notes</option>
+                <option>Follow-up</option>
+                <option>Task</option>
+              </select></label
+            >
+            <label
+              >Title<input
+                id="related-title"
+                class="text-input"
+                required
+                maxlength="200"
+            /></label>
+            <label
+              >Link (optional)<input
+                id="related-url"
+                class="text-input"
+                type="url"
+                placeholder="https://..."
+            /></label>
+            <label
+              >Context<textarea
+                id="related-body"
+                class="text-input"
+                maxlength="12000"
+              ></textarea>
+            </label>
+            <button type="submit" class="history-button">Add reference</button>
+          </form>
+          <div id="related-list"></div>
+        </section>
+        <section data-quick-panel="documentation" hidden>
+          <h3>Documentation</h3>
+          <p class="panel-hint">
+            Word and Confluence references associated with this ticket.
+          </p>
+          <div id="ticket-documentation-list"></div>
+          <button
+            type="button"
+            id="ticket-add-documentation"
+            class="history-button"
+          >
+            Add documentation reference
+          </button>
+          <button
+            type="button"
+            id="ticket-queue-documentation"
+            class="history-button"
+          >
+            Queue for documentation
+          </button>
+        </section>
+        <section data-quick-panel="ai" hidden></section>
         <section data-quick-panel="notes" hidden>
           <h3>Private notes</h3>
           <form id="quick-note-form">

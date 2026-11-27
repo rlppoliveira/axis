@@ -1,0 +1,267 @@
+﻿/* Related context: canonical sources, local relationships and official Jira links. */
+const relatedWorkspace = { items: [], jira: null };
+const relatedGroups = [
+  ["ServiceNow Incidents & Requests", ["ServiceNow ticket"]],
+  ["Related Emails", ["Email"]],
+  ["Related Meetings", ["Meeting transcript"]],
+  ["Decisions", ["Decision"]],
+  ["Action Items", ["Task"]],
+  ["Follow-ups", ["Follow-up"]],
+  ["Dependencies", ["Dependency", "Jira issue"]],
+  ["Private note references", ["Personal note"]],
+  [
+    "Documentation",
+    [
+      "Word document",
+      "Confluence page",
+      "Functional Specification",
+      "Technical Specification",
+      "Deployment Documentation",
+      "Test Scenarios",
+      "Business Requirements",
+      "Release Notes",
+    ],
+  ],
+];
+function resetRelatedWorkspace() {
+  integrationDetails.open = false;
+  reuse.open = false;
+  relatedWorkspace.items = [];
+  relatedWorkspace.jira = null;
+  $("#related-search").value = "";
+  $("#related-category").value = "";
+  $("#shared-reference-results").textContent = "";
+  $("#integration-state-list").textContent = "";
+}
+function updateRelatedJira(data) {
+  relatedWorkspace.jira = data;
+  renderRelatedWorkspace();
+}
+async function loadRelatedWorkspace() {
+  const key = sideEditor.key,
+    serial = jiraQuickViewSerial;
+  const data = await draftRequest(
+    `/api/issues/${encodeURIComponent(key)}/context`,
+  );
+  if (serial !== jiraQuickViewSerial) return;
+  relatedWorkspace.items = data.items;
+  renderRelatedWorkspace();
+}
+function renderRelatedWorkspace() {
+  const query = $("#related-search").value.toLowerCase().trim(),
+    category = $("#related-category").value;
+  const matches = (item) =>
+    `${item.title || item.summary || ""} ${item.source_ref || item.key || ""} ${item.body || ""} ${item.source_status || item.status || ""}`
+      .toLowerCase()
+      .includes(query);
+  const official = relatedWorkspace.jira;
+  const jiraItems = official
+    ? [
+        ...(official.parent
+          ? [{ ...official.parent, relationship: "Parent" }]
+          : []),
+        ...(official.children || []).map((item) => ({
+          ...item,
+          relationship: "Child",
+        })),
+      ]
+    : [];
+  const jiraLink = (item) =>
+    `<article class="context-entry"><small>Official Jira relationship · ${escapeHtml(item.relationship || "Linked")}</small><button type="button" class="history-button" data-related-ticket="${escapeHtml(item.key)}">${escapeHtml(item.key)} · ${escapeHtml(item.summary)}</button><p>${escapeHtml(item.issueType || "Issue")} · ${escapeHtml(item.status || "Unknown")}</p></article>`;
+  let html = "";
+  if (!category || category === "Linked Jira Issues")
+    html += `<section class="related-group"><h4>Linked Jira Issues</h4>${jiraItems.filter(matches).map(jiraLink).join("") || `<p class="panel-hint">${official ? "No matching Jira parent or children." : "Jira relationships have not loaded. Refresh Overview to retry."}</p>`}</section>`;
+  for (const [heading, kinds] of relatedGroups) {
+    if (category && category !== heading) continue;
+    const items = relatedWorkspace.items.filter(
+      (item) => kinds.includes(item.kind) && matches(item),
+    );
+    let rows = items
+      .map(
+        (item) =>
+          `<article class="context-entry" data-context-id="${item.id}"><small>${escapeHtml(item.kind)} · ${item.origin === "AI" ? "AI suggestion" : "AXIS local relationship"} · ${escapeHtml(item.relation_state)}</small><h4>${escapeHtml(item.title)}</h4><p>${escapeHtml(item.body)}</p><small>Reference: ${escapeHtml(item.source_ref || String(item.entity_id))} · Source status: ${escapeHtml(item.source_status || "Unknown")} · ${escapeHtml(item.source_date ? formatNoteTimestamp(item.source_date) : "Source date unknown")}</small>${item.kind === "Personal note" && /^note:\d+$/.test(item.source_ref) ? `<button type="button" class="history-button" data-view-private-note="${item.source_ref.slice(5)}">Read private note</button>` : safeReferenceUrl(item.url) ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Open original source</a>` : ""}<div class="note-history-actions">${item.relation_state === "suggested" ? `<button type="button" data-relation-decision="confirmed">Accept link</button><button type="button" data-relation-decision="rejected">Reject link</button>` : ""}<button type="button" data-remove-context="${item.id}" class="history-button">Remove relationship</button></div><div class="related-note-preview"></div></article>`,
+      )
+      .join("");
+    if (heading === "Dependencies" && official)
+      rows =
+        (official.links || [])
+          .map((link) => ({ ...link.issue, relationship: link.relationship }))
+          .filter(matches)
+          .map(jiraLink)
+          .join("") + rows;
+    if (heading === "Follow-ups" && !query) {
+      const issue = state.issues.find((item) => item.key === sideEditor.key);
+      if (issue?.followUpDate)
+        rows += `<article class="context-entry"><small>AXIS tracking · shared follow-up</small><p>${escapeHtml(issue.followUpDate)}</p><button class="history-button" type="button" data-related-followup>View / reschedule</button></article>`;
+    }
+    if (rows || category)
+      html += `<section class="related-group"><h4>${heading}</h4>${rows || '<p class="panel-hint">No matching references.</p>'}</section>`;
+  }
+  $("#related-list").innerHTML =
+    html ||
+    '<p class="panel-hint">No related information matches this search.</p>';
+}
+const relatedPanel = $('[data-quick-panel="related"]');
+relatedPanel.querySelector(".panel-hint").textContent =
+  "Official Jira relationships and local AXIS references. External services are not synchronized; source status and dates on manual references are user-provided.";
+const tools = document.createElement("div");
+tools.className = "related-search-tools";
+tools.innerHTML =
+  '<input id="related-search" class="text-input" type="search" placeholder="Search related context…" aria-label="Search related context"><select id="related-category" class="text-input" aria-label="Related category"><option value="">All categories</option><option>Linked Jira Issues</option>' +
+  relatedGroups.map(([name]) => `<option>${name}</option>`).join("") +
+  "</select>";
+$("#related-list").before(tools);
+$("#related-search").oninput = renderRelatedWorkspace;
+$("#related-category").onchange = renderRelatedWorkspace;
+const addDetails = document.createElement("details");
+addDetails.className = "overview-disclosure";
+addDetails.innerHTML = "<summary>Add relationship manually</summary>";
+$("#related-form").before(addDetails);
+addDetails.append($("#related-form"));
+for (const kind of ["Dependency", "Jira issue"]) {
+  const option = document.createElement("option");
+  option.textContent = kind;
+  $("#related-type").append(option);
+}
+const fields = document.createElement("div");
+fields.className = "panel-form";
+fields.innerHTML =
+  '<label>Source reference ID (optional)<input id="related-source-ref" class="text-input" maxlength="200"></label><label>Source status (if known)<input id="related-source-status" class="text-input" maxlength="100" placeholder="Unknown"></label><label>Source date (if known)<input id="related-source-date" class="text-input" type="date"></label><label class="related-proposal-toggle"><input id="related-proposed" type="checkbox"> Propose this relationship for review</label>';
+$('#related-form button[type="submit"]').before(fields);
+const reuse = document.createElement("details");
+reuse.className = "overview-disclosure";
+reuse.innerHTML =
+  '<summary>Link an existing AXIS reference</summary><form id="shared-reference-search" class="panel-form"><label>Search shared sources<input id="shared-reference-query" class="text-input" type="search"></label><button type="submit" class="history-button">Search references</button></form><button type="button" id="find-private-notes" class="history-button">Choose an existing private note</button><div id="shared-reference-results"></div>';
+addDetails.after(reuse);
+$("#shared-reference-search").onsubmit = (event) => {
+  event.preventDefault();
+  sideAction(async () => {
+    const data = await draftRequest(
+      `/api/context/entities?q=${encodeURIComponent($("#shared-reference-query").value)}`,
+    );
+    $("#shared-reference-results").innerHTML =
+      `<p class="panel-hint">${data.entities.length} of ${data.total} shared references</p>` +
+      data.entities
+        .map(
+          (item) =>
+            `<article class="context-entry"><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.kind)} · ${item.linked_tickets} relationship(s)</p><button type="button" class="history-button" data-reuse-reference="${item.id}">Link to this ticket</button></article>`,
+        )
+        .join("");
+  });
+};
+$("#find-private-notes").onclick = () =>
+  sideAction(async () => {
+    const data = await draftRequest("/api/notes");
+    $("#shared-reference-results").innerHTML =
+      data.notes
+        .map(
+          (note) =>
+            `<article class="context-entry"><strong>Private note #${note.id}</strong><p>${escapeHtml(note.issue_key)} · ${escapeHtml(formatNoteTimestamp(note.updated_at))}</p><button type="button" class="history-button" data-reuse-note="${note.id}">Link private note</button></article>`,
+        )
+        .join("") || '<p class="panel-hint">No existing private notes.</p>';
+  });
+$("#shared-reference-results").onclick = (event) => {
+  const button = event.target.closest(
+    "[data-reuse-reference],[data-reuse-note]",
+  );
+  if (!button) return;
+  sideAction(async () => {
+    await draftRequest(
+      `/api/issues/${encodeURIComponent(sideEditor.key)}/context`,
+      "POST",
+      button.dataset.reuseNote
+        ? { noteId: Number(button.dataset.reuseNote) }
+        : { entityId: Number(button.dataset.reuseReference) },
+    );
+    await loadRelatedWorkspace();
+    $("#quick-action-feedback").textContent =
+      "Existing source linked. No source content was copied or published.";
+  });
+};
+$("#related-list").addEventListener("click", (event) => {
+  const decision = event.target.closest("[data-relation-decision]"),
+    noteButton = event.target.closest("[data-view-private-note]");
+  if (event.target.closest("[data-related-followup]")) {
+    $(".ticket-more-actions").open = true;
+    $("#quick-review-menu").open = true;
+    $("#quick-review-date").focus();
+  }
+  if (decision)
+    sideAction(async () => {
+      const id = Number(
+          decision.closest("[data-context-id]").dataset.contextId,
+        ),
+        item = relatedWorkspace.items.find((row) => row.id === id);
+      await draftRequest(
+        `/api/issues/${encodeURIComponent(sideEditor.key)}/context`,
+        "PATCH",
+        {
+          id,
+          version: item.link_version,
+          state: decision.dataset.relationDecision,
+        },
+      );
+      await loadRelatedWorkspace();
+    });
+  if (noteButton)
+    sideAction(async () => {
+      const data = await draftRequest(
+          `/api/context/notes/${noteButton.dataset.viewPrivateNote}`,
+        ),
+        area = noteButton
+          .closest("[data-context-id]")
+          .querySelector(".related-note-preview");
+      area.innerHTML = `<small>Private · ${escapeHtml(data.note.issue_key)} · v${data.note.version}</small><pre>${escapeHtml(data.note.body)}</pre>`;
+    });
+});
+const integrationDetails = document.createElement("details");
+integrationDetails.className = "overview-disclosure";
+integrationDetails.innerHTML =
+  '<summary>Integration availability</summary><div id="integration-state-list"></div>';
+reuse.after(integrationDetails);
+integrationDetails.addEventListener("toggle", () => {
+  if (integrationDetails.open) loadContextIntegrations();
+});
+async function loadContextIntegrations() {
+  try {
+    const data = await draftRequest("/api/context/integrations");
+    $("#integration-state-list").innerHTML = data.integrations
+      .map(
+        (item) =>
+          `<div class="context-entry"><strong>${escapeHtml(item.name)} · ${escapeHtml(item.state)}</strong><p class="panel-hint">${escapeHtml(item.reason)}</p><label><input type="checkbox" data-context-integration="${escapeHtml(item.name)}" ${item.enabled ? "checked" : ""}> Enable connector when configured</label></div>`,
+      )
+      .join("");
+  } catch (error) {
+    $("#integration-state-list").textContent = error.message;
+  }
+}
+$("#integration-state-list").onchange = (event) => {
+  const input = event.target.closest("[data-context-integration]");
+  if (input)
+    sideAction(async () => {
+      await draftRequest("/api/context/integrations", "PUT", {
+        name: input.dataset.contextIntegration,
+        enabled: input.checked,
+      });
+      await loadContextIntegrations();
+    });
+};
+$("#related-type").addEventListener("change", () => {
+  if ($("#related-type").value === "Personal note") {
+    reuse.open = true;
+    $("#find-private-notes").click();
+  }
+});
+
+function safeReferenceUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) &&
+      !url.username &&
+      !url.password
+      ? url.href
+      : "";
+  } catch {
+    return "";
+  }
+}

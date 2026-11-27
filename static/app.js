@@ -1130,7 +1130,7 @@ function openWordPreview(issueKey, batchItems = []) {
 async function loadWordIssueContext(issueKey, serial) {
   try {
     const response = await fetch(
-      `/api/issues/${encodeURIComponent(issueKey)}/jira`,
+      `/api/issues/${encodeURIComponent(issueKey)}/jira?section=overview`,
     );
     const data = await response.json();
     if (serial !== state.wordPreviewSerial) return;
@@ -1844,51 +1844,12 @@ function renderTicketStatus(issue, data = {}) {
 }
 function renderIssueOverview(selector, issue, includeStatus = false) {
   if (selector === "#jira-quick-overview") {
-    const detailsOpen = $(selector).querySelector("details")?.open ?? false;
-    const project = issue.projectKey || issue.project || "Not set";
-    const detailDate = (value) => {
-      const date = parseDate(value);
-      if (!date) return "Not set";
-      return `${new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }).format(date)} · ${new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date)}`;
-    };
-    const rows = [
-      ["Reporter", issue.reporter || "Not set"],
-      ["Project", project],
-      ["Issue type", issue.issueType || "Issue"],
-      [
-        "Sprint",
-        (issue.sprints || [])
-          .map((sprint) => sprint.name)
-          .filter(Boolean)
-          .join(", ") || "No sprint",
-      ],
-      ["Labels", (issue.labels || []).join(", ") || "No labels"],
-      ["Due date", issue.dueDate || "Not set"],
-      ["Created", detailDate(issue.created)],
-      ["Updated", detailDate(issue.updated)],
-      ["Resolution", issue.resolution || "Unresolved"],
-    ];
-    const icon =
-      '<svg class="detail-type-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h6l3 2 3-2h6v16h-6l-3 2-3-2H3zM12 6v16"/></svg>';
-    const renderValue = (label, value) => {
-      if (label === "Labels" && issue.labels?.length)
-        return issue.labels
-          .map(
-            (item) =>
-              `<span class="detail-label-chip">${escapeHtml(item)}</span>`,
-          )
-          .join(" ");
-      if (label === "Project" || label === "Issue type")
-        return icon + escapeHtml(value);
-      if (label === "Due date" && !issue.dueDate)
-        return '<span class="detail-not-set">Not set</span>';
-      return escapeHtml(value);
-    };
-    $(selector).innerHTML =
-      `<details class="quick-more-details"${detailsOpen ? " open" : ""}><summary><span class="quick-meta"><span class="detail-person"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-3c0-6 16-6 16 0v3z"/></svg>${escapeHtml(issue.assignee || "Unassigned")}</span><span class="detail-dot">•</span><span>BA ${escapeHtml(issue.ba || "Not set")}</span><span class="detail-dot">•</span><span class="detail-priority"><svg class="detail-priority-flag" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 22V3c5-5 10 5 16 0v11c-6 5-11-5-16 0"/></svg>${escapeHtml(issue.priority || "Unprioritized")}</span></span><span class="details-toggle-label"><svg class="details-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span class="details-more">More details</span><span class="details-less">Less details</span></span></summary><dl>${rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${renderValue(label, value)}</dd></div>`).join("")}</dl></details>`;
+    $(selector).replaceChildren();
+    $(selector).hidden = true;
     $("#jira-quick-status").textContent = issue.status || "Unknown";
     $("#jira-quick-status").dataset.category =
       issue.statusCategory || "undefined";
+    updatePersistentTicketHeader(issue);
     return;
   }
   const properties = [
@@ -1929,7 +1890,7 @@ function renderIssueHierarchy(selector, data) {
       ...children.map((issue) => ({ issue, role: "Child" })),
     ];
     $("#jira-quick-hierarchy-title").innerHTML =
-      `Relationships <span class="relationship-count">${relations.length}</span>`;
+      `Parent & Children <span class="relationship-count">${relations.length}</span>`;
     $(selector).innerHTML = relations.length
       ? `<ul class="relationship-list">${relations
           .map(({ issue, role }) => {
@@ -1967,6 +1928,7 @@ async function loadIssueHierarchy(
       : serial === detailState.serial && issueKey === state.selectedKey;
     if (!current) return;
     renderIssueHierarchy(selector, data);
+    if (quickView) renderJiraRelations(data);
     renderIssueOverview(
       quickView ? "#jira-quick-overview" : "#ticket-overview",
       data.issue,
@@ -2075,21 +2037,17 @@ function openJiraQuickView(issueKey, trigger, linkedIssue = null) {
   $("#quick-action-feedback").textContent = "";
   $("#quick-note-body").value = "";
   switchQuickTab("overview");
-  loadQuickNotes(issueKey, serial);
   renderIssueOverview("#jira-quick-overview", issue, true);
-  $("#jira-quick-overview details").open = false;
   $("#jira-quick-hierarchy").innerHTML =
     '<p class="hierarchy-empty">Loading hierarchy…</p>';
-  $("#jira-quick-hierarchy-title").textContent = "Relationships";
+  $("#jira-quick-hierarchy-title").textContent = "Parent & Children";
   $("#jira-quick-status").textContent = issue.status;
   $("#jira-quick-feedback").textContent = "Loading Jira details…";
   $("#jira-quick-description").textContent = "";
   $("#jira-quick-comments").innerHTML = "";
   $("#jira-quick-comment-count").textContent = "";
-  $("#jira-quick-history").innerHTML = "<li>Loading status history…</li>";
   $("#jira-quick-close").focus();
   loadJiraQuickDetails(issueKey, serial);
-  loadJiraQuickHistory(issueKey, serial);
   loadIssueHierarchy(issueKey, "#jira-quick-hierarchy", serial, true);
 }
 async function loadJiraQuickDetails(issueKey, serial) {
@@ -2098,6 +2056,7 @@ async function loadJiraQuickDetails(issueKey, serial) {
       `/api/issues/${encodeURIComponent(issueKey)}/jira`,
     );
     if (serial !== jiraQuickViewSerial || $("#jira-quick-view").hidden) return;
+    renderTicketAttachments(data.attachments || []);
     if (data.issue)
       renderIssueOverview("#jira-quick-overview", data.issue, true);
     renderJiraRichText(
@@ -2107,18 +2066,31 @@ async function loadJiraQuickDetails(issueKey, serial) {
       issueKey,
       data.attachments,
     );
-    $("#jira-quick-comments").innerHTML = data.comments.length
-      ? data.comments
-          .map(
-            (comment) =>
-              `<li><strong>${escapeHtml(comment.author)}</strong> <small>${escapeHtml(formatDate(comment.created))}</small><div class="jira-comment-content">${jiraRichHtml(comment.body, comment.bodyHtml, issueKey, data.attachments)}</div></li>`,
-          )
-          .join("")
-      : "<li>No comments.</li>";
-    $("#jira-quick-comment-count").textContent =
-      data.total > data.comments.length
-        ? `Showing ${data.comments.length} of ${data.total}`
-        : `${data.total}`;
+    const criteriaSection = $("#ticket-acceptance");
+    const criteriaContent = $("#ticket-acceptance-content");
+    criteriaContent.textContent = "";
+    const heading = [
+      ...$("#jira-quick-description").querySelectorAll("h1,h2,h3,h4,h5,h6"),
+    ].find((node) =>
+      /acceptance criteria|crit[e?]rios de aceita/i.test(node.textContent),
+    );
+    if (heading) {
+      let node = heading.nextElementSibling;
+      while (node && !/^H[1-6]$/.test(node.tagName)) {
+        criteriaContent.append(node.cloneNode(true));
+        node = node.nextElementSibling;
+      }
+    }
+    if (data.acceptanceCriteria) {
+      renderJiraRichText(
+        "#ticket-acceptance-content",
+        data.acceptanceCriteria,
+        null,
+        issueKey,
+        data.attachments,
+      );
+    }
+    criteriaSection.hidden = !criteriaContent.textContent.trim();
     $("#jira-quick-feedback").textContent = "";
   } catch (error) {
     if (serial === jiraQuickViewSerial && !$("#jira-quick-view").hidden)
@@ -2134,34 +2106,6 @@ function formatTimelineDate(value) {
         timeZone: "Europe/Lisbon",
       }).format(date)
     : "Unknown date";
-}
-async function loadJiraQuickHistory(issueKey, serial) {
-  try {
-    const data = await draftRequest(
-      `/api/issues/${encodeURIComponent(issueKey)}/history`,
-    );
-    if (serial !== jiraQuickViewSerial || $("#jira-quick-view").hidden) return;
-    $("#jira-quick-status").textContent =
-      data.currentStatus ||
-      state.issues.find((item) => item.key === issueKey)?.status ||
-      "Unknown";
-    $("#jira-quick-status").dataset.category =
-      data.currentStatusCategory || "undefined";
-    $("#jira-quick-history").innerHTML = data.history.length
-      ? [...data.history]
-          .sort((a, b) => (Date.parse(a.date) || 0) - (Date.parse(b.date) || 0))
-          .map(
-            (change) =>
-              `<li class="status-timeline-entry"><strong>${escapeHtml(change.from)} &rarr; ${escapeHtml(change.to)}</strong><time datetime="${escapeHtml(change.date || "")}" title="${escapeHtml(change.date || "")}">${escapeHtml(formatTimelineDate(change.date))}</time></li>`,
-          )
-          .join("")
-      : "<li>No status changes were returned by Jira.</li>";
-  } catch (error) {
-    if (serial === jiraQuickViewSerial && !$("#jira-quick-view").hidden) {
-      $("#jira-quick-history").innerHTML =
-        `<li>${escapeHtml(error.message)}</li>`;
-    }
-  }
 }
 function noteIsDirty() {
   return $("#notes-input").value !== detailState.savedNoteBody;
@@ -2696,6 +2640,10 @@ async function draftRequest(path, method = "GET", body) {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await response.json();
+  if (method !== "GET") {
+    panelResources.delete("activity");
+    panelResources.delete("documentation");
+  }
   if (!response.ok) throw new Error(data.error || "The draft request failed.");
   return data;
 }
@@ -3676,6 +3624,7 @@ $("#word-paragraph").addEventListener("input", updateWordPreviewAvailability);
 $("#word-inspect").addEventListener("click", inspectWordDocument);
 $("#word-preview-download").addEventListener("click", downloadWordPreview);
 function switchQuickTab(name) {
+  loadSelectedPanel(name).catch(() => {});
   if (name === "edit" && !sideEditor.loaded) sideAction(loadSideEditor);
   document
     .querySelectorAll("[data-quick-tab]")
@@ -3697,16 +3646,11 @@ async function loadQuickNotes(key, serial) {
     );
     if (serial !== jiraQuickViewSerial) return;
     sideEditor.notes = data.notes;
-    $("#quick-notes").innerHTML =
-      data.notes
-        .map(
-          (note) =>
-            `<li data-note-id="${note.id}"><small>${escapeHtml(formatNoteTimestamp(note.created_at))}</small><p>${escapeHtml(note.body)}</p><div class="note-history-actions"><button type="button" data-note-action="edit">Edit</button><button type="button" data-note-action="remove">Remove</button><button type="button" data-side-note="${note.id}">Publish to Jira</button></div></li>`,
-        )
-        .join("") || "<li>No private notes yet.</li>";
+    renderPersonalNotes();
   } catch (error) {
     if (serial === jiraQuickViewSerial)
       $("#quick-notes").textContent = error.message;
+    throw error;
   }
 }
 document.querySelector(".quick-tabs").addEventListener("click", (event) => {
@@ -3772,6 +3716,9 @@ $("#quick-note-form").addEventListener("submit", async (event) => {
     });
     if (serial !== jiraQuickViewSerial) return;
     $("#quick-note-body").value = "";
+    await clearPersonalDraft(key).catch((error) => {
+      $("#personal-draft-status").textContent = error.message;
+    });
     await loadQuickNotes(key, serial);
     await loadIssues();
   } catch (error) {
@@ -3986,6 +3933,8 @@ const sideEditor = {
   loaded: false,
 };
 function resetSideEditor(key) {
+  resetPanelResources();
+  resetTicketContext();
   $("#quick-comment-body").value = "";
   $("#quick-inline-edit").setAttribute("aria-pressed", "false");
   Object.assign(sideEditor, {
@@ -4017,8 +3966,18 @@ function resetSideEditor(key) {
 }
 function sideHasEdits() {
   return (
+    hasDocumentReviewEdits() ||
     Boolean($("#quick-note-body").value.trim()) ||
     Boolean($("#quick-comment-body").value.trim()) ||
+    Boolean(
+      $("#related-title").value.trim() ||
+      $("#related-body").value.trim() ||
+      $("#related-source-ref").value.trim() ||
+      $("#related-source-status").value.trim() ||
+      $("#related-source-date").value ||
+      (intelligence.record &&
+        $("#ticket-ai-text").value !== intelligence.record.body),
+    ) ||
     sideEditor.controls.some((item) => item.input.value !== item.initial)
   );
 }
@@ -4268,45 +4227,31 @@ async function refreshSideTicket() {
     true,
   );
   await loadJiraQuickDetails(sideEditor.key, jiraQuickViewSerial);
-  await loadJiraQuickHistory(sideEditor.key, jiraQuickViewSerial);
+  if (panelResources.has("activity")) await loadTicketActivity();
+  if (panelResources.has("comments")) {
+    panelResources.delete("comments");
+    await loadSelectedPanel("comments");
+  }
 }
 $("#quick-comment-review").addEventListener("click", () =>
   sideAction(async () => {
     const body = $("#quick-comment-body").value.trim();
     if (!body) return;
     const key = encodeURIComponent(sideEditor.key);
-    const saved = await draftRequest(`/api/issues/${key}/drafts`, "POST", {
-      title: "Side panel comment",
-      body,
-      ...(sideEditor.sourceNote
-        ? {
-            sourceNoteId: sideEditor.sourceNote.id,
-            sourceNoteVersion: sideEditor.sourceNote.version,
-          }
-        : {}),
-    });
+    const saved = await savePanelCommentDraft(body);
     const review = await draftRequest(
       `/api/issues/${key}/drafts/${saved.draft.id}/review`,
       "POST",
       {},
     );
-    if (!review.canPublish)
-      throw new Error("Jira publishing is not authorized.");
-    await draftRequest(
-      `/api/issues/${key}/drafts/${saved.draft.id}/publish`,
-      "POST",
-      {
-        reviewToken: review.reviewToken,
-        confirmed: true,
-      },
-    );
-    $("#quick-comment-body").value = "";
-    sideEditor.sourceNote = null;
-    sideEditor.comment = null;
-    await refreshSideTicket();
-    $("#quick-action-feedback").textContent = state.demoMode
-      ? "Comment simulated locally."
-      : "Comment published to Jira.";
+    sideEditor.comment = { id: saved.draft.id, review };
+    $("#quick-comment-text").textContent = review.body;
+    $("#quick-comment-mode").textContent = state.demoMode
+      ? "Local simulation. No comment will be sent to Jira."
+      : "Review this exact comment before publishing to Jira.";
+    $("#quick-comment-confirm").checked = false;
+    $("#quick-comment-publish").disabled = true;
+    $("#quick-comment-preview").hidden = false;
   }),
 );
 $("#quick-comment-body").addEventListener("input", () => {
@@ -4373,7 +4318,7 @@ $("#quick-notes").addEventListener("click", (event) => {
     return;
   sideEditor.sourceNote = note;
   $("#quick-comment-body").value = note.body;
-  switchQuickTab("activity");
+  switchQuickTab("comments");
   $("#quick-comment-review").click();
 });
 $("#quick-comment-confirm").addEventListener(
@@ -4396,6 +4341,7 @@ $("#quick-comment-publish").addEventListener("click", () =>
       { reviewToken: comment.review.reviewToken, confirmed: true },
     );
     $("#quick-comment-body").value = "";
+    jiraCore.draft = null;
     await refreshSideTicket();
     $("#quick-action-feedback").textContent = state.demoMode
       ? "Comment simulated locally."
@@ -4466,14 +4412,6 @@ function placeInlineFields() {
   document
     .querySelectorAll(".inline-meta-field")
     .forEach((row) => row.remove());
-  const labels = {
-    reporter: "Reporter",
-    project: "Project",
-    issuetype: "Issue type",
-    duedate: "Due date",
-    labels: "Labels",
-    customfield_10020: "Sprint",
-  };
   for (const item of sideEditor.controls) {
     let target =
       item.key === "summary"
@@ -4481,19 +4419,17 @@ function placeInlineFields() {
         : item.key === "description"
           ? $("#jira-quick-description")
           : null;
-    if (labels[item.key])
-      target = [...document.querySelectorAll(".quick-more-details dl > div")]
-        .find(
-          (row) => row.querySelector("dt")?.textContent === labels[item.key],
-        )
-        ?.querySelector("dd");
     const wrapper = item.input.parentElement;
-    if (item.key === "assignee") target = $(".quick-meta .detail-person");
-    if (item.key === "priority") target = $(".quick-meta .detail-priority");
-    if (item.key === "customfield_10127")
-      target = [...document.querySelectorAll(".quick-meta > span")].find(
-        (node) => node.textContent.startsWith("BA "),
-      );
+    const headerLabel = {
+      assignee: "Assignee",
+      priority: "Priority",
+      customfield_10127: "BA",
+      issuetype: "Type",
+    }[item.key];
+    if (headerLabel)
+      target = [...document.querySelectorAll("#ticket-header-meta > div")]
+        .find((row) => row.querySelector("dt")?.textContent === headerLabel)
+        ?.querySelector("dd");
     if (target) {
       target.replaceChildren(item.input);
       item.input.addEventListener("click", (event) => event.stopPropagation());
@@ -4501,9 +4437,7 @@ function placeInlineFields() {
         event.stopPropagation(),
       );
       wrapper.remove();
-    } else if (
-      ["assignee", "priority", "customfield_10127"].includes(item.key)
-    ) {
+    } else {
       const label = document.createElement("label");
       label.className = "inline-meta-field";
       label.textContent = item.metadata.name;
@@ -4516,7 +4450,7 @@ function placeInlineFields() {
       $("#quick-edit-preview").hidden = true;
     });
   }
-  $("#jira-quick-overview details").open = true;
+  $("#jira-quick-overview").hidden = !$("#jira-quick-overview").children.length;
 }
 $("#quick-inline-edit").addEventListener("click", () =>
   sideAction(async () => {
@@ -4581,3 +4515,86 @@ $("#quick-note-save").innerHTML =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>';
 $("#quick-note-save").setAttribute("aria-label", "Save note to history");
 $("#quick-note-save").title = "Save note to history";
+
+// Dedicated ticket sections keep related work within the same panel.
+$('[data-quick-panel="comments"]').append(
+  $("#jira-quick-comments").closest("section"),
+  $("#quick-comment-composer"),
+);
+$("#quick-comment-review").title = "Review before publishing";
+$("#quick-comment-review").setAttribute(
+  "aria-label",
+  "Review comment before publishing",
+);
+function resetTicketContext() {
+  $("#ticket-acceptance").hidden = true;
+  $("#related-list").textContent = "";
+  $("#ticket-documentation-list").textContent = "";
+  $("#related-form").reset();
+  $("#ticket-ai-form").reset();
+  $("#ticket-ai-result").hidden = true;
+  $("#ticket-ai-text").value = "";
+}
+async function loadTicketContext() {
+  await loadRelatedWorkspace();
+}
+$("#related-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  sideAction(async () => {
+    await draftRequest(
+      `/api/issues/${encodeURIComponent(sideEditor.key)}/context`,
+      "POST",
+      {
+        kind: $("#related-type").value,
+        title: $("#related-title").value,
+        url: $("#related-url").value,
+        body: $("#related-body").value,
+        sourceRef: $("#related-source-ref").value,
+        status: $("#related-source-status").value,
+        date: $("#related-source-date").value,
+        state: $("#related-proposed").checked ? "suggested" : "confirmed",
+      },
+    );
+    $("#related-form").reset();
+    await loadTicketContext();
+  });
+});
+for (const list of ["#related-list", "#ticket-documentation-list"])
+  $(list).addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-context]");
+    if (button)
+      sideAction(async () => {
+        await draftRequest(
+          `/api/issues/${encodeURIComponent(sideEditor.key)}/context`,
+          "DELETE",
+          { id: Number(button.dataset.removeContext) },
+        );
+        await loadTicketContext();
+      });
+  });
+$("#ticket-add-documentation").addEventListener("click", () => {
+  switchQuickTab("related");
+  $("#related-form").closest("details").open = true;
+  $("#related-type").value = "Word document";
+  $("#related-title").focus();
+});
+$("#ticket-queue-documentation").addEventListener("click", () =>
+  queueIssueForDocumentation(sideEditor.key),
+);
+
+$('[data-quick-panel="overview"]').append($("#ticket-acceptance"));
+
+function renderPanelComments(data, issueKey) {
+  $("#jira-quick-comments").innerHTML = data.comments.length
+    ? data.comments
+        .map(
+          (comment) =>
+            `<li><strong>${escapeHtml(comment.author)}</strong> <small>${escapeHtml(formatDate(comment.created))}</small><div class="jira-comment-content">${jiraRichHtml(comment.body, comment.bodyHtml, issueKey, data.attachments)}</div></li>`,
+        )
+        .join("")
+    : "<li>No comments.</li>";
+  $("#jira-quick-comment-count").textContent =
+    data.total > data.comments.length
+      ? `Showing ${data.comments.length} of ${data.total}`
+      : `${data.total}`;
+}
