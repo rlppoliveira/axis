@@ -307,8 +307,18 @@ def get_db():
 
     initialize_context(connection)
     from intelligence import initialize as initialize_intelligence
+    from documentation_intelligence import (
+        initialize as initialize_documentation_intelligence,
+    )
+    from documentation_learning import initialize as initialize_documentation_learning
+    from knowledge import initialize as initialize_knowledge
+    from confluence_workflow import initialize as initialize_confluence
 
     initialize_intelligence(connection)
+    initialize_documentation_intelligence(connection)
+    initialize_documentation_learning(connection)
+    initialize_knowledge(connection)
+    initialize_confluence(connection)
     return connection
 
 
@@ -5791,6 +5801,18 @@ register_related_context(app, globals())
 from intelligence import register as register_intelligence
 
 register_intelligence(app, globals())
+from documentation_intelligence import register as register_documentation_intelligence
+
+register_documentation_intelligence(app, globals())
+from documentation_learning import register as register_documentation_learning
+
+register_documentation_learning(app, globals())
+from knowledge import register as register_knowledge
+
+register_knowledge(app, globals())
+from confluence_workflow import register as register_confluence
+
+register_confluence(app, globals())
 
 if __name__ == "__main__":
     print(

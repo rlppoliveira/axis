@@ -96,7 +96,11 @@ As propostas guardam versão, original, texto sugerido, diferenças, justificaç
 
 Descrições e estados são preparados nos editores Jira existentes para confirmação final, que verificam o valor original e as permissões disponíveis. Descrições com formatação rica exigem edição manual para preservar essa estrutura. Propostas de documentação ficam guardadas localmente; não existe publicação automática para Word ou Confluence. O estado da proposta AI acompanha publicações de comentários; os restantes destinos mantêm o estado de aprovação, sem alegar publicação.
 
-Intelligence settings permite desativar a IA ou ações individuais, escolher um modelo Ollama já instalado, definir o limite de contexto e a duração de cache. O único fornecedor implementado é o Ollama local em `127.0.0.1:11434`. A cache usa ação, instruções, modelo, versão do prompt e impressões digitais das fontes. Regenerate ignora a cache. A app continua disponível quando a IA está desligada ou o modelo está indisponível.
+**Intelligence settings** permite desativar a IA ou ações individuais, ajustar o limite de contexto e a duração da cache e, opcionalmente, indicar um modelo instalado. Em `auto`, o Router escolhe entre os modelos locais configurados. Para _Gap Analysis_, _Identify Risks_ e _Identify Missing Requirements_, dá preferência aos modelos classificados como avançados. A pré-visualização de fontes é calculada em Python.
+
+O Router opera em **Local Only**. Consulta o catálogo do Ollama em `127.0.0.1:11434` antes de enviar contexto e só considera modelos instalados com capacidade de geração e sem destino remoto declarado. A cache depende das fontes, do modelo instalado e da versão do prompt. **Regenerate** ignora a cache. O orçamento de contexto usa uma estimativa conservadora e reserva 2.200 tokens de saída por tentativa. O histórico SQLite `ai_executions` guarda os últimos 1.000 registos com motivo, duração, estado e contagens de tokens disponíveis, sem copiar prompts ou respostas.
+
+Opcionalmente, define `AXIS_LOCAL_MODELS` com um objeto JSON, por exemplo `{"qwen3:4b":{"context":16384,"tier":"standard"}}`. O campo `context` é o limite de tokens permitido para esse modelo e `tier` aceita `standard` ou `advanced`. `AXIS_AI_MAX_RETRIES` aceita 0 a 2 tentativas adicionais e tem valor predefinido 0. Com tentativas adicionais autorizadas, o Router pode tentar outro modelo local elegível. O fluxo antigo de geração automática Word permanece separado nesta fase.
 
 Os testes automáticos usam respostas estruturadas simuladas e bases temporárias. Incluem fontes, consentimento, cache, aprovação, conflitos, publicação demo, evidências inválidas e resultados incertos. Não validam permissões Atlassian reais.
 
@@ -104,9 +108,45 @@ Os testes automáticos usam respostas estruturadas simuladas e bases temporária
 
 `npm run format` formata o frontend e a documentação com Prettier e o Python com Ruff. `npm run format:check` verifica ambos sem alterar ficheiros. Instale as ferramentas Python com `python -m pip install -r requirements-dev.txt`. O script encontra o Python da `.venv` ou o portátil deste workspace; pode selecionar outro com `TRACKER_TEST_PYTHON`. `.editorconfig` define UTF-8, finais de linha LF e indentação; `pyproject.toml` fixa as convenções Python. Arquivos históricos, dados locais e dependências vendorizadas ficam excluídos.
 
+## Análise de impacto documental
+
+No separador **Docs** de um ticket, abre **Documentation impact**, seleciona um ficheiro `.docx` e clica em **Analyze impact**. O AXIS inspeciona o corpo do documento e sugere até cinco secções para rever, mostrando excertos do Word e dos campos Jira que sustentam a correspondência. A análise usa pesquisa por termos em Python. Uma correspondência com o Jira não confirma impacto funcional nem publicação. Se a evidência for insuficiente, o relatório indica essa limitação.
+
+A estrutura extraída e o relatório ficam guardados em SQLite. Uma análise com o mesmo conteúdo reutiliza a extração por hash. Alterações nos campos Jira usados ou no ficheiro produzem um novo relatório. O processo não grava o ficheiro original, não cria alterações no Word e não chama um modelo. O fluxo existente de cópias Word para revisão continua disponível separadamente.
+
+Em cada relatório, abre **Prepare Word review**, seleciona novamente o mesmo DOCX e escolhe a secção e o tipo de alteração. Introduz o texto proposto e, se útil, indica o motivo. **Create review copy** guarda uma cópia independente com Track Changes nativo e um comentário com a referência Jira. No Word, podes aceitar, rejeitar ou editar a proposta. AXIS verifica o hash do ficheiro e os campos Jira usados no relatório antes de gerar a cópia. A substituição de parágrafos com hiperligações, campos ou formatação direta mista é feita no próprio Word.
+
+Em cada cópia de revisão, **Approve Word version and compare** regista o DOCX final depois de resolveres as revisões no Word e confirmares a aprovação. O AXIS guarda o original (V1), a proposta (V2) e as versões finais aprovadas (V3). Revisões antigas podem pedir o original exato para reconstruir o ciclo. A comparação analisa texto do corpo do documento e de tabelas, incluindo casos em que a decisão sobre uma alteração continua incerta.
+
+As correções podem originar candidatos de aprendizagem. Podes validá-los, rejeitá-los ou revogar a validação. A IA só recupera orientação validada e atual para o mesmo Jira quando preparas uma proposta de documentação e incluis **Documentation references** entre as fontes.
+
+## Pesquisa de conhecimento
+
+No separador **Related**, abre **Validate idea** para procurar soluções e documentação relacionadas. Em **Jira history**, usa **Import next batch** para avançar até 30 tickets de cada vez no projeto do ticket aberto. **Restart from recent issues** volta à primeira página e atualiza as entradas cujo conteúdo mudou. Também podes iniciar a pesquisa com uma secção de um relatório em **Docs → Find related evidence**.
+
+A pesquisa usa o índice lexical FTS5 do SQLite. Mostra excertos e proveniência de Jiras importados com acesso atual, secções Word e referências confirmadas. Os documentos e a aprendizagem de Word ficam no âmbito do ticket a que foram associados. Confirmar uma referência local não equivale a uma verificação independente. O estado de workflow e as versões alvo do Jira aparecem separados da evidência de implementação ou publicação. A cobertura depende das fontes locais e dos lotes importados.
+
+O separador **AI** apresenta um briefing factual ao abrir. Usa os dados disponíveis no Jira e as evidências relacionadas no índice local. A geração de propostas fica em **Advanced proposal tools**. Também podes usar **Validate idea** na área principal antes de abrir ou criar um ticket. A pesquisa na área principal usa apenas histórico Jira disponível no projeto escolhido.
+
+Nos relatórios de impacto documental, **Prepare Documentation Updates** prepara uma proposta local para a secção selecionada. A proposta inclui a secção Word e as evidências Jira disponíveis, e aparece em **Documentation proposals**. Depois de rever e aprovar o texto, podes transferi-lo para o formulário de revisão Word. A criação da cópia com Track Changes continua a ser uma ação separada.
+
+## Revisão independente de páginas Confluence
+
+Em **Docs → Confluence page reviews**, carrega a página de demonstração `101`. Podes ler a estrutura, substituir um parágrafo simples, acrescentar texto a uma secção ou propor um novo heading. Revê as diferenças, aprova o rascunho e confirma a publicação no simulador. O histórico pode ser comparado com a versão atual. Uma mudança na versão ou no conteúdo da página obriga a preparar outro rascunho. O histórico Confluence tem registos e versões próprios.
+
+O modo `cloud` é opcional e permite apenas leitura das páginas autorizadas pela conta configurada e por `AXIS_CONFLUENCE_PAGE_IDS`. A configuração é feita no servidor com as variáveis em `.env.example`. Os rascunhos e as aprovações ficam locais. A publicação neste release está disponível no simulador.
+
+## Avaliação local das propostas Word
+
+`python scripts/evaluate-documentation.py --run` executa casos fictícios em bases temporárias. Usa `--runs 3` para gerar três novas respostas por caso e `--show-drafts` para ler essas propostas fictícias. Mede cobertura de requisitos, duração, os tokens reportados pelo Ollama e a reutilização do resultado. Um resultado aquém dos critérios é indicado separadamente dos erros técnicos.
+
+As propostas de Word partem da secção e dos excertos relevantes. Uma verificação por termos assinala possíveis omissões de timing, quantidades e restrições e pode pedir uma confirmação adicional ao aprovar. **Insert excerpt** permite recuperar o texto Jira assinalado dentro da proposta editável. A confirmação fica vinculada ao texto e à evidência da proposta. Esta verificação ajuda a orientar a revisão e tem limites na deteção de paráfrases e de contradições.
+
+Em **Intelligence settings → Execution metrics**, podes consultar as contagens de execução, duração e tokens que o modelo reportou, além dos resultados agregados dos ciclos Word. Os valores são agregados e não incluem os textos dos documentos.
+
 ## Diagnóstico do Ollama
 
-A integração não instala nem inicia o Ollama. O serviço deve estar disponível em `http://127.0.0.1:11434` e o modelo escolhido em Intelligence settings deve estar instalado. Sem configuração guardada, o modelo é `qwen3:4b` (ou `LOCAL_DOCUMENTATION_MODEL`).
+A integração requer o serviço Ollama disponível em `http://127.0.0.1:11434` e um modelo local instalado. A configuração predefinida é `auto`, que usa `qwen3:4b` (ou `LOCAL_DOCUMENTATION_MODEL`) quando não existe um registo de modelos.
 
 Depois de instalar a aplicação Windows oficial e a iniciar, `ollama list` mostra os modelos instalados. `ollama pull qwen3:4b` descarrega o modelo predefinido, se necessário. `ollama serve` inicia o serviço pela linha de comandos quando a aplicação Ollama não o está a executar. Estes comandos não são executados automaticamente pelo AXIS.
 

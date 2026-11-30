@@ -132,6 +132,16 @@ def register(app, services):
                     (issue_key,),
                 )
             ]
+            word_review = db.execute(
+                """
+                SELECT COUNT(*) AS total, COALESCE(SUM(EXISTS (
+                    SELECT 1 FROM guide_approvals a WHERE a.review_id=w.id
+                )), 0) AS approved
+                FROM guide_word_reviews w JOIN guide_impact_reports r ON r.id=w.report_id
+                WHERE r.issue_key=?
+            """,
+                (issue_key,),
+            ).fetchone()
         finally:
             db.close()
         warnings = []
@@ -151,6 +161,10 @@ def register(app, services):
             {
                 "documents": items,
                 "wordDrafts": batches,
+                "wordReviews": {
+                    "pending": word_review["total"] - word_review["approved"],
+                    "approved": word_review["approved"],
+                },
                 "warnings": warnings,
                 "externalPublishing": False,
             }

@@ -2628,23 +2628,32 @@ function loadDraftEditor(draft) {
   renderDraftControls();
 }
 async function draftRequest(path, method = "GET", body) {
+  const upload = body instanceof FormData;
   const response = await fetch(path, {
     method,
     headers:
       method === "GET"
         ? {}
         : {
-            "Content-Type": "application/json",
+            ...(upload ? {} : { "Content-Type": "application/json" }),
             "X-CSRF-Token": state.csrfToken || "",
           },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(body === undefined
+      ? {}
+      : { body: upload ? body : JSON.stringify(body) }),
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (method !== "GET") {
     panelResources.delete("activity");
     panelResources.delete("documentation");
   }
-  if (!response.ok) throw new Error(data.error || "The draft request failed.");
+  if (!response.ok)
+    throw new Error(
+      data.error ||
+        (response.status === 413
+          ? "The selected file is too large."
+          : "The draft request failed."),
+    );
   return data;
 }
 async function loadDrafts() {
@@ -3624,6 +3633,14 @@ $("#word-paragraph").addEventListener("input", updateWordPreviewAvailability);
 $("#word-inspect").addEventListener("click", inspectWordDocument);
 $("#word-preview-download").addEventListener("click", downloadWordPreview);
 function switchQuickTab(name) {
+  if (
+    name === "ai" &&
+    panelResources.has("ai") &&
+    document
+      .querySelector('[data-quick-tab="ai"]')
+      .getAttribute("aria-pressed") !== "true"
+  )
+    void loadBriefing(jiraQuickViewSerial);
   loadSelectedPanel(name).catch(() => {});
   if (name === "edit" && !sideEditor.loaded) sideAction(loadSideEditor);
   document

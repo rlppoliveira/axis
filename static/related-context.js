@@ -26,6 +26,10 @@ const relatedGroups = [
 function resetRelatedWorkspace() {
   integrationDetails.open = false;
   reuse.open = false;
+  discovery.open = false;
+  discovery.querySelector("form").reset();
+  $("#knowledge-results").replaceChildren();
+  $("#knowledge-feedback").textContent = "";
   relatedWorkspace.items = [];
   relatedWorkspace.jira = null;
   $("#related-search").value = "";
@@ -133,6 +137,164 @@ reuse.className = "overview-disclosure";
 reuse.innerHTML =
   '<summary>Link an existing AXIS reference</summary><form id="shared-reference-search" class="panel-form"><label>Search shared sources<input id="shared-reference-query" class="text-input" type="search"></label><button type="submit" class="history-button">Search references</button></form><button type="button" id="find-private-notes" class="history-button">Choose an existing private note</button><div id="shared-reference-results"></div>';
 addDetails.after(reuse);
+const discovery = document.createElement("details");
+discovery.className = "overview-disclosure";
+discovery.innerHTML = `<summary>Validate idea</summary>
+  <form id="knowledge-search" class="panel-form">
+    <label>Idea or capability<textarea class="text-input" name="objective" rows="2" minlength="3" maxlength="500" required></textarea></label>
+    <button type="submit" class="history-button">Find existing solutions</button>
+  </form>
+  <details class="overview-disclosure"><summary>Jira history</summary>
+    <p class="panel-hint">Import up to 30 issues at a time from this Jira project.</p>
+    <button type="button" class="history-button" data-knowledge-import="next">Import next batch</button>
+    <button type="button" class="history-button" data-knowledge-import="restart">Restart from recent issues</button>
+  </details>
+  <p class="panel-hint" id="knowledge-feedback" role="status"></p>
+  <div id="knowledge-results"></div>`;
+addDetails.before(discovery);
+function openKnowledgeDiscovery(objective) {
+  switchQuickTab("related");
+  discovery.open = true;
+  const form = $("#knowledge-search");
+  form.elements.objective.value = objective.slice(0, 500);
+  form.elements.objective.focus();
+  if (objective.trim().length >= 3) form.requestSubmit();
+}
+function knowledgeAction(action, data, show) {
+  const key = sideEditor.key;
+  const serial = jiraQuickViewSerial;
+  if (!key) return;
+  sideAction(async () => {
+    const feedback = $("#knowledge-feedback");
+    feedback.textContent =
+      action === "sync"
+        ? "Importing Jira history…"
+        : "Searching available evidence…";
+    try {
+      const result = await draftRequest(
+        `/api/issues/${encodeURIComponent(key)}/knowledge/${action}`,
+        "POST",
+        data,
+      );
+      if (serial === jiraQuickViewSerial) show(result, feedback);
+    } catch (error) {
+      if (serial === jiraQuickViewSerial) feedback.textContent = error.message;
+    }
+  });
+}
+$("#knowledge-search").onsubmit = (event) => {
+  event.preventDefault();
+  knowledgeAction(
+    "discover",
+    { objective: event.currentTarget.elements.objective.value },
+    (data, feedback) => {
+      feedback.textContent = data.assessment;
+      $("#knowledge-results").innerHTML = renderKnowledgeResults(data);
+    },
+  );
+};
+function renderKnowledgeResults(data, workspace = false) {
+  return (
+    `<p class="panel-hint">${escapeHtml(data.coverage)} ${data.moreHistory ? "More history is available to import." : ""} ${data.staleHistory ? "Some matches changed in Jira. Restart the import to refresh them." : ""}</p>` +
+    data.results
+      .map((item) => {
+        const evidence = item.evidence;
+        let sourceAction = "";
+        if (workspace && item.kind === "Historical Jira") {
+          sourceAction = `<button type="button" class="history-button" data-workspace-match="${escapeHtml(item.issueKey)}">Open ticket</button>`;
+        } else if (
+          item.kind === "Historical Jira" &&
+          item.issueKey !== sideEditor.key
+        ) {
+          if (!jiraCore.relations.has(item.issueKey))
+            jiraCore.relations.set(item.issueKey, {
+              key: item.issueKey,
+              summary: item.title.split(" · ").slice(1).join(" · "),
+              status: evidence.workflowStatus,
+            });
+          sourceAction = `<button type="button" class="history-button" data-related-ticket="${escapeHtml(item.issueKey)}">Open ticket</button>`;
+        } else if (item.kind === "Approved Word section") {
+          const source = `/api/issues/${encodeURIComponent(item.issueKey)}/documents/impact/${evidence.reportId}/word-review/${encodeURIComponent(evidence.reviewId)}/learning/approved/${evidence.approvalVersion}`;
+          sourceAction = `<a href="${source}" download>Download approved Word · v${evidence.approvalVersion}</a>`;
+        } else if (safeReferenceUrl(evidence.url)) {
+          sourceAction = `<a href="${escapeHtml(evidence.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`;
+        }
+        return `<article class="context-entry">
+            <small>${escapeHtml(item.kind)} · ${escapeHtml(item.relationship)}</small>
+            <h4>${escapeHtml(item.title)}</h4><p>${escapeHtml(item.excerpt)}</p>
+            <small>${escapeHtml(item.issueKey)} · Lifecycle: ${escapeHtml(evidence.lifecycle)}
+            ${evidence.workflowStatus ? ` · Source status: ${escapeHtml(evidence.workflowStatus)}` : ""}
+            ${evidence.fixVersions?.length ? ` · Jira fix versions: ${escapeHtml(evidence.fixVersions.join(", "))}` : ""}
+            ${evidence.sourceVersion ? ` · Source version: ${escapeHtml(evidence.sourceVersion)}` : ""}
+            ${evidence.updated ? ` · ${escapeHtml(formatNoteTimestamp(evidence.updated))}` : ""}</small>
+            ${evidence.evidenceOrigin ? `<p class="panel-hint">${escapeHtml(evidence.evidenceOrigin)}</p>` : ""}
+            <div>${sourceAction}</div></article>`;
+      })
+      .join("")
+  );
+}
+const workspaceDiscovery = $("#workspace-discovery");
+const workspaceDiscoveryForm = workspaceDiscovery.querySelector("form");
+const workspaceMatches = new Map();
+workspaceDiscovery.addEventListener("toggle", () => {
+  if (!workspaceDiscovery.open) return;
+  const projects = [
+    ...new Set(state.issues.map((issue) => issue.projectKey).filter(Boolean)),
+  ].sort();
+  $("#discovery-projects").replaceChildren(
+    ...projects.map((project) => new Option(project, project)),
+  );
+  if (projects.length === 1 && !workspaceDiscoveryForm.elements.project.value)
+    workspaceDiscoveryForm.elements.project.value = projects[0];
+});
+workspaceDiscoveryForm.onsubmit = async (event) => {
+  event.preventDefault();
+  const button = workspaceDiscoveryForm.querySelector("button");
+  if (button.disabled) return;
+  const feedback = workspaceDiscovery.querySelector('[role="status"]');
+  const results = $("#workspace-discovery-results");
+  button.disabled = true;
+  feedback.textContent = "Checking project evidence…";
+  results.textContent = "";
+  workspaceMatches.clear();
+  try {
+    const data = await draftRequest("/api/knowledge/discover", "POST", {
+      project: workspaceDiscoveryForm.elements.project.value
+        .trim()
+        .toUpperCase(),
+      objective: workspaceDiscoveryForm.elements.objective.value.trim(),
+    });
+    feedback.textContent = data.assessment;
+    results.innerHTML = renderKnowledgeResults(data, true);
+    for (const item of data.results) workspaceMatches.set(item.issueKey, item);
+  } catch (error) {
+    feedback.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+$("#workspace-discovery-results").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-workspace-match]");
+  if (!button) return;
+  const item = workspaceMatches.get(button.dataset.workspaceMatch);
+  if (!item) return;
+  openJiraQuickView(item.issueKey, button, {
+    key: item.issueKey,
+    summary: item.title.split(" · ").slice(1).join(" · "),
+    status: item.evidence.workflowStatus,
+  });
+});
+discovery.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-knowledge-import]");
+  if (button)
+    knowledgeAction(
+      "sync",
+      { restart: button.dataset.knowledgeImport === "restart" },
+      (data, feedback) => {
+        feedback.textContent = `${data.processed} Jira issues checked for ${data.project}. ${data.more ? "More history is available." : "End of this import."}`;
+      },
+    );
+});
 $("#shared-reference-search").onsubmit = (event) => {
   event.preventDefault();
   sideAction(async () => {

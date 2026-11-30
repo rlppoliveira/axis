@@ -108,7 +108,8 @@ panelHeader.append(mode);
 panelHeader.append($(".quick-tabs"));
 const openLink = document.createElement("a");
 openLink.id = "ticket-open-jira";
-openLink.textContent = "↗";
+openLink.innerHTML =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M21 3 10 14M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>';
 openLink.title = "Open in Jira";
 openLink.setAttribute("aria-label", "Open in Jira");
 openLink.target = "_blank";
@@ -116,7 +117,8 @@ openLink.rel = "noopener noreferrer";
 const copy = document.createElement("button");
 copy.type = "button";
 copy.id = "ticket-copy-link";
-copy.textContent = "⧉";
+copy.innerHTML =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>';
 copy.title = "Copy ticket link";
 copy.setAttribute("aria-label", "Copy ticket link");
 copy.onclick = async () => {
@@ -134,11 +136,17 @@ $(".quick-actions").prepend(openLink, copy);
 const more = document.createElement("details");
 more.className = "ticket-more-actions";
 more.innerHTML =
-  '<summary aria-label="More actions" title="More actions">⋯</summary><div></div>';
+  '<summary aria-label="More actions" title="More actions"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div></div>';
 $(".quick-actions").append(more);
 more.querySelector("div").append($("#quick-review-menu"));
 $("#quick-follow-label").classList.add("sr-only");
 $("#quick-follow").title = "Follow / unfollow ticket";
+$("#quick-expand").innerHTML =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg>';
+$("#quick-expand").title = "Expand / restore panel";
+$("#jira-quick-close").innerHTML =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+$("#jira-quick-close").title = "Close ticket";
 const resize = document.createElement("div");
 resize.id = "ticket-panel-resizer";
 resize.tabIndex = 0;

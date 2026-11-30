@@ -36,6 +36,10 @@
       defer
     ></script>
     <script
+      src="{{ url_for('static', filename='confluence.js') }}"
+      defer
+    ></script>
+    <script
       src="{{ url_for('static', filename='related-context.js') }}"
       defer
     ></script>
@@ -310,6 +314,39 @@
             </div>
           </div>
         </div>
+
+        <details id="workspace-discovery" class="overview-disclosure">
+          <summary>Validate idea</summary>
+          <form class="panel-form">
+            <label
+              >Jira project
+              <input
+                class="text-input"
+                name="project"
+                list="discovery-projects"
+                maxlength="40"
+                placeholder="e.g. ORBIT"
+                required
+            /></label>
+            <datalist id="discovery-projects"></datalist>
+            <label
+              >Idea or capability
+              <textarea
+                class="text-input"
+                name="objective"
+                rows="2"
+                minlength="3"
+                maxlength="500"
+                required
+              ></textarea>
+            </label>
+            <button type="submit" class="history-button">
+              Find existing solutions
+            </button>
+          </form>
+          <p class="panel-hint" role="status"></p>
+          <div id="workspace-discovery-results"></div>
+        </details>
 
         <nav class="filters" aria-label="Filter tickets">
           <button
@@ -719,7 +756,53 @@
           <p class="panel-hint">
             Word and Confluence references associated with this ticket.
           </p>
+          <p id="ticket-doc-state" class="panel-hint"></p>
           <div id="ticket-documentation-list"></div>
+          <details class="overview-disclosure" id="ticket-doc-proposals">
+            <summary>Documentation proposals</summary>
+            <div id="ticket-doc-proposal-list"></div>
+            <div id="ticket-doc-review-editor"></div>
+          </details>
+          <details id="ticket-impact" class="overview-disclosure">
+            <summary>Documentation impact</summary>
+            <form id="ticket-impact-form" class="panel-form">
+              <label for="ticket-impact-file">Word document</label>
+              <input
+                id="ticket-impact-file"
+                type="file"
+                name="document"
+                accept=".docx"
+                required
+              />
+              <p class="panel-hint">
+                Save a local analysis of this document against the ticket.
+              </p>
+              <button type="submit" class="history-button">
+                Analyze impact
+              </button>
+            </form>
+            <div id="ticket-impact-reports" aria-live="polite"></div>
+          </details>
+          <details id="confluence-workflow" class="overview-disclosure">
+            <summary>Confluence page reviews</summary>
+            <p class="panel-hint" data-cf-mode></p>
+            <form class="panel-form" data-cf-load hidden>
+              <label
+                >Page ID<input
+                  name="page"
+                  class="text-input"
+                  inputmode="numeric"
+                  pattern="[1-9][0-9]{0,19}"
+                  maxlength="20"
+                  required
+              /></label>
+              <button type="submit" class="history-button">Load page</button>
+            </form>
+            <p class="panel-hint" role="status" data-cf-feedback></p>
+            <div data-cf-page></div>
+            <div data-cf-comparison></div>
+            <div data-cf-review></div>
+          </details>
           <button
             type="button"
             id="ticket-add-documentation"

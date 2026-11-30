@@ -3655,7 +3655,7 @@ body:has(#jira-quick-view.expanded:not([hidden])) {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding-top: 0;
+  padding-top: 18px;
 }
 #quick-action-feedback:empty {
   display: none;
@@ -4153,5 +4153,86 @@ body:has(#jira-quick-view.expanded:not([hidden])) {
   border-radius: 6px;
 }
 #ai-publication-description {
+  white-space: pre-wrap;
+}
+
+/* Shared compact ticket actions and note metadata. */
+#jira-quick-view .quick-actions > a,
+#jira-quick-view .quick-actions > button,
+#jira-quick-view .ticket-more-actions > summary,
+#jira-quick-view #jira-quick-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+#jira-quick-view .quick-actions > a:hover,
+#jira-quick-view .quick-actions > button:hover,
+#jira-quick-view .ticket-more-actions > summary:hover,
+#jira-quick-view #jira-quick-close:hover {
+  background: var(--surface-secondary);
+  color: var(--ink);
+  border-color: var(--line);
+}
+#jira-quick-view .quick-actions > button[aria-pressed="true"] {
+  background: var(--surface-secondary);
+  color: var(--ink);
+}
+#jira-quick-view .quick-actions svg,
+#jira-quick-view #jira-quick-close svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ticket-more-actions > summary::-webkit-details-marker {
+  display: none;
+}
+.note-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.note-date-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.note-date-item > span {
+  opacity: 0.8;
+}
+.note-date-item time {
+  font-variant-numeric: tabular-nums;
+}
+.note-version-badge {
+  border: 1px solid var(--line);
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+}
+.note-pinned-label {
+  color: var(--ink);
+}
+
+[data-cf-review] .version-comparison p {
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }

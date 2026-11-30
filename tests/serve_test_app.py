@@ -2,6 +2,7 @@
 
 import os
 import json
+import io
 import sys
 import tempfile
 from pathlib import Path
@@ -18,14 +19,28 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
         FRONTEND_DIST=str(root / "no-build"),
     )
     import app
+    from ai_router import Router
     from werkzeug.serving import make_server
     from unittest.mock import patch
+    from docx import Document
+    from flask import send_file
+
+    @app.app.get("/__test/guide.docx")
+    def fixture_guide():
+        guide = Document()
+        issue = app.jira_api_get("issue/ORBIT-103", {"fields": "summary"})
+        guide.add_heading(issue["fields"]["summary"], 1)
+        guide.add_paragraph("Consulte os pedidos recentes.")
+        buffer = io.BytesIO()
+        guide.save(buffer)
+        buffer.seek(0)
+        return send_file(buffer, download_name="guide.docx")
 
     def local_model_fixture(url, **kwargs):
         assert url == app.LOCAL_OLLAMA_CHAT_URL
         payload = kwargs["json"]
         assert isinstance(payload.get("format"), dict)
-        context = json.loads(payload["messages"][1]["content"])
+        context = json.loads(payload["messages"][1]["content"].split("\n\n", 1)[-1])
         sources = context["sources"]
         result = {
             "proposal": "Review the ticket scope with the team.",
@@ -58,6 +73,7 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
             side_effect=AssertionError("External network disabled"),
         ),
         patch.object(app.requests, "post", side_effect=local_model_fixture),
+        patch.object(Router, "installed", return_value={"qwen3:4b": "fixture"}),
     ):
         server = make_server("127.0.0.1", 0, app.app)
         print(f"http://127.0.0.1:{server.server_port}", flush=True)

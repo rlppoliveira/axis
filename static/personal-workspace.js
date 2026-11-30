@@ -21,6 +21,22 @@ function renderPrivateMarkdown(body, id) {
     })
     .join("<br>");
 }
+function renderNoteMetadata(note) {
+  const stamp = (value, label) => {
+    const date = parseDate(value);
+    const compact = date
+      ? new Intl.DateTimeFormat("en-GB", {
+          day: "numeric",
+          month: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+          timeZone: "Europe/Lisbon",
+        }).format(date)
+      : "Unknown";
+    return `<span class="note-date-item"><span>${label}</span><time datetime="${escapeHtml(value || "")}" title="${escapeHtml(formatNoteTimestamp(value))}">${escapeHtml(compact)}</time></span>`;
+  };
+  return `<div class="note-metadata">${stamp(note.created_at, "Created")}${note.version > 1 ? stamp(note.updated_at, "Updated") : ""}<span class="note-version-badge" title="Version ${note.version}">v${note.version}</span>${note.pinned ? '<span class="note-pinned-label">Pinned</span>' : ""}</div>`;
+}
 function renderPersonalNotes() {
   const query = $("#personal-note-search").value.trim().toLowerCase();
   const notes = [...(sideEditor.notes || [])]
@@ -32,7 +48,7 @@ function renderPersonalNotes() {
     notes
       .map(
         (note) =>
-          `<li data-note-id="${note.id}"><small>${note.pinned ? "Pinned · " : ""}Created ${escapeHtml(formatNoteTimestamp(note.created_at))}${note.version > 1 ? ` · Updated ${escapeHtml(formatNoteTimestamp(note.updated_at))}` : ""} · v${note.version}</small><p>${renderPrivateMarkdown(note.body, note.id)}</p>${
+          `<li data-note-id="${note.id}">${renderNoteMetadata(note)}<p>${renderPrivateMarkdown(note.body, note.id)}</p>${
             noteTags(note).length
               ? `<div class="note-tag-chips">${noteTags(note)
                   .map(
@@ -41,7 +57,7 @@ function renderPersonalNotes() {
                   )
                   .join("")}</div>`
               : ""
-          }<div class="note-history-actions"><button type="button" data-note-action="edit">Edit</button><button type="button" data-note-action="remove">Remove</button><button type="button" data-personal-action="pin">${note.pinned ? "Unpin" : "Pin"}</button><button type="button" data-personal-action="versions">Versions</button><button type="button" data-side-note="${note.id}">Prepare Jira comment</button><details class="note-tags-editor"><summary>${noteTags(note).length ? "Edit tags" : "+ Tags"}</summary><label class="note-tag-label">Tags (optional)<input class="text-input" data-note-tags="${note.id}" aria-label="Note tags, comma separated" placeholder="decision, follow-up" value="${escapeHtml(noteTags(note).join(", "))}"></label><small>Separate with commas. Leave empty to remove tags.</small></details></div><div class="note-versions" hidden></div></li>`,
+          }<div class="note-history-actions"><details class="note-tags-editor"><summary>${noteTags(note).length ? "Edit tags" : "+ Tags"}</summary><label class="note-tag-label">Tags (optional)<input class="text-input" data-note-tags="${note.id}" aria-label="Note tags, comma separated" placeholder="decision, follow-up" value="${escapeHtml(noteTags(note).join(", "))}"></label><small>Separate with commas. Leave empty to remove tags.</small></details><button type="button" data-note-action="edit">Edit</button><button type="button" data-note-action="remove">Remove</button><button type="button" data-personal-action="pin">${note.pinned ? "Unpin" : "Pin"}</button><button type="button" data-personal-action="versions">Versions</button><button type="button" data-side-note="${note.id}">Prepare Jira comment</button></div><div class="note-versions" hidden></div></li>`,
       )
       .join("") || "<li>No matching private notes.</li>";
 }

@@ -129,6 +129,8 @@ test(
         "\n" +
         readFileSync(path.join(root, "static/docs-activity.js"), "utf8") +
         "\n" +
+        readFileSync(path.join(root, "static/confluence.js"), "utf8") +
+        "\n" +
         readFileSync(path.join(root, "static/related-context.js"), "utf8") +
         "\n" +
         readFileSync(path.join(root, "static/intelligence.js"), "utf8"),
@@ -457,6 +459,11 @@ test(
       url.endsWith("/ai-proposal"),
     ).length;
     await w.loadSelectedPanel("ai");
+    assert.match(
+      $("#ticket-briefing").textContent,
+      /Review acceptance criteria/,
+    );
+    assert.equal($("#ai-advanced").open, false);
     assert.equal(
       panelRequests.filter((url) => url.endsWith("/ai-proposal")).length,
       beforeAI,
@@ -606,6 +613,20 @@ test(
       }
     }
     $("#ticket-ai-text").value = "";
+    await w.loadSelectedPanel("related");
+    $('[data-knowledge-import="next"]').click();
+    await until(
+      () => $("#knowledge-feedback").textContent.includes("issues checked"),
+      "Jira history import did not finish",
+    );
+    $("#knowledge-search").elements.objective.value = "exportação";
+    $("#knowledge-search").dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () => $("#knowledge-results").textContent.includes("ORBIT-105"),
+      "Discovery did not surface a matching historical Jira",
+    );
     await w.draftRequest("/api/issues/ORBIT-103/context", "POST", {
       kind: "Word document",
       title: "UI documentation reference",
@@ -616,6 +637,43 @@ test(
       $("#ticket-documentation-list").textContent,
       /UI documentation reference/,
     );
+    const { csrfToken } = await (await request("/api/config")).json();
+    const fixture = await (await request("/__test/guide.docx")).blob();
+    const upload = new FormData();
+    upload.append("document", fixture, "guide.docx");
+    const analysis = await request("/api/issues/ORBIT-103/documents/impact", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+      body: upload,
+    });
+    assert.equal(analysis.status, 201);
+    await w.loadTicketDocuments();
+    $("[data-prepare-documentation]").dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () => $("[data-doc-review-proposal]"),
+      "Prepared documentation proposal missing",
+    );
+    $("[data-doc-review-proposal]").click();
+    assert.ok($("#ticket-doc-review-editor").contains($("#ticket-ai-result")));
+    $("#ai-approval").checked = true;
+    $("#ai-approval").dispatchEvent(new w.Event("change"));
+    $("#ai-approve").click();
+    await until(
+      () =>
+        !$("#ai-prepare").disabled &&
+        $("#quick-action-feedback").textContent.includes("Proposal approved"),
+      "Documentation approval was not prepared",
+    );
+    $("#ai-prepare").click();
+    await until(
+      () =>
+        $("[data-word-review-form]")?.elements.text.value ===
+        "Review the ticket scope with the team.",
+      "Approved proposal did not reach the Word review",
+    );
+    $("[data-word-review-form]").elements.text.value = "";
     const docForm = $("[data-doc-review]");
     docForm.elements.status.value = "Draft";
     docForm.elements.version.value = "0.1";
@@ -629,6 +687,43 @@ test(
         ),
       "Document review did not save",
     );
+    $("#confluence-workflow").open = true;
+    $("#confluence-workflow").dispatchEvent(new w.Event("toggle"));
+    await until(
+      () => !$("[data-cf-load]").hidden,
+      "Confluence demo did not load",
+    );
+    const submitConfluence = (selector) =>
+      $(selector).dispatchEvent(
+        new w.Event("submit", { bubbles: true, cancelable: true }),
+      );
+    submitConfluence("[data-cf-load]");
+    await until(
+      () => $("[data-cf-propose]"),
+      "Confluence page outline missing",
+    );
+    $("[data-cf-propose]").elements.text.value =
+      "Keep the approval reason with the request.";
+    submitConfluence("[data-cf-propose]");
+    await until(
+      () => $('[data-cf-decision="approve"]'),
+      "Confluence approval form missing",
+    );
+    $('[data-cf-decision="approve"]').elements.confirm.checked = true;
+    submitConfluence('[data-cf-decision="approve"]');
+    await until(
+      () => $('[data-cf-decision="publish"]'),
+      "Confluence publish confirmation missing",
+    );
+    $('[data-cf-decision="publish"]').elements.confirm.checked = true;
+    submitConfluence('[data-cf-decision="publish"]');
+    await until(
+      () =>
+        $("[data-cf-review]").textContent.includes(
+          "Published as demo page version 2",
+        ),
+      "Confluence demo draft was not published",
+    );
     await w.loadSelectedPanel("activity");
     assert.match(
       $("#ticket-activity-timeline").textContent,
@@ -641,6 +736,16 @@ test(
       /Documentation metadata updated/,
     );
     w.closeJiraQuickView();
+    const ideas = $("#workspace-discovery form");
+    ideas.elements.project.value = "ORBIT";
+    ideas.elements.objective.value = "exportação";
+    ideas.dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () => $("#workspace-discovery-results").textContent.includes("ORBIT-105"),
+      "Workspace discovery should work without an open ticket",
+    );
     extraIssues = [
       {
         ...sample,

@@ -399,6 +399,16 @@ def register(app, services):
                 row["name"]: bool(row["enabled"])
                 for row in db.execute("SELECT * FROM context_integration_settings")
             }
+            from confluence_workflow import connection_info
+
+            confluence = connection_info(db, services["DEMO_MODE"])
+            states = {
+                name: "Unavailable" if enabled.get(name, True) else "Disabled"
+                for name in names
+            }
+            states["Confluence"] = {"demo": "Demo", "cloud": "Read only"}.get(
+                confluence["mode"], states["Confluence"]
+            )
             return jsonify(
                 {
                     "integrations": [
@@ -406,10 +416,10 @@ def register(app, services):
                             "name": name,
                             "enabled": enabled.get(name, True),
                             "connected": False,
-                            "state": "Unavailable"
-                            if enabled.get(name, True)
-                            else "Disabled",
-                            "reason": "No authorized connector is configured. Manual references remain available.",
+                            "state": states[name],
+                            "reason": confluence["reason"]
+                            if name == "Confluence"
+                            else "No authorized connector is configured. Manual references remain available.",
                         }
                         for name in names
                     ]
