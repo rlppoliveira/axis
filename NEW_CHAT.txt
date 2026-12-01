@@ -1,0 +1,15 @@
+Continue the AXIS AI Router implementation.
+
+Read the relevant section of docs/PROGRESS.md and locate the affected components using docs/PROJECT_MAP.md.
+
+Resume from the last verified implementation state.
+
+Do not repeat completed work or perform a full repository audit.
+
+Follow AGENTS.md and use relevant skills.
+
+Implement only the next approved task.
+
+
+
+[ ] Atualizar PROGRESS.md ao terminar uma fase

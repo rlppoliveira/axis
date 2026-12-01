@@ -1,7 +1,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
-const { readFileSync, existsSync } = require("node:fs");
+const { existsSync } = require("node:fs");
+const { runInContext } = require("node:vm");
 const path = require("node:path");
 const { JSDOM, VirtualConsole } = require("jsdom");
 
@@ -20,7 +21,7 @@ async function until(predicate, message) {
 
 test(
   "supplied frontend works with Flask and local demo data",
-  { timeout: 30000 },
+  { timeout: 120000 },
   async (t) => {
     const child = spawn(python, ["-u", "tests/serve_test_app.py"], {
       cwd: root,
@@ -90,11 +91,34 @@ test(
     t.after(() => dom.window.close());
     const w = dom.window;
     const panelRequests = [];
+    async function browserRequest(url, options) {
+      if (!(options?.body instanceof w.FormData)) return request(url, options);
+      const body = new FormData();
+      for (const [name, value] of options.body) {
+        if (typeof value === "string") {
+          body.append(name, value);
+        } else if (value.name) {
+          const buffer = await new Promise((resolve, reject) => {
+            const reader = new w.FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsArrayBuffer(value);
+          });
+          body.append(
+            name,
+            new Blob([buffer], { type: value.type }),
+            value.name,
+          );
+        }
+      }
+      return request(url, { ...options, body });
+    }
     w.fetch = (url, options) => {
       panelRequests.push(String(url));
-      const promise = request(url, options);
+      const promise = browserRequest(url, options);
       pending.add(promise);
-      promise.finally(() => pending.delete(promise));
+      const settled = () => pending.delete(promise);
+      void promise.then(settled, settled);
       return promise;
     };
     w.AbortController = AbortController;
@@ -113,28 +137,14 @@ test(
       const url = asset.getAttribute("src") || asset.getAttribute("href");
       const response = await request(url);
       assert.equal(response.status, 200, `Missing asset ${url}`);
-      await response.arrayBuffer();
+      if (asset.tagName === "SCRIPT") {
+        runInContext(await response.text(), dom.getInternalVMContext(), {
+          filename: url,
+        });
+      } else {
+        await response.arrayBuffer();
+      }
     }
-    w.eval(
-      readFileSync(path.join(root, "static/vendor/purify.min.js"), "utf8"),
-    );
-    w.eval(
-      readFileSync(path.join(root, "static/app.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/ticket-panel.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/jira-core.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/personal-workspace.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/docs-activity.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/confluence.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/related-context.js"), "utf8") +
-        "\n" +
-        readFileSync(path.join(root, "static/intelligence.js"), "utf8"),
-    );
     await until(
       () => !$("#refresh-button").disabled,
       "Initial issue loading did not complete",
@@ -175,7 +185,14 @@ test(
 
     const baseline = await (await request("/api/issues")).json();
     const sample = baseline.issues[0];
-    w.openJiraQuickView("ORBIT-102");
+    $('[data-jira-view="ORBIT-102"] svg').dispatchEvent(
+      new w.MouseEvent("click", { bubbles: true }),
+    );
+    assert.equal($("#jira-quick-view").hidden, false);
+    assert.equal($("#jira-quick-key").textContent, "ORBIT-102");
+    assert.ok(
+      panelRequests.includes("/api/issues/ORBIT-102/jira?section=overview"),
+    );
     await until(
       () => !$("#quick-notes").textContent.includes("Loading"),
       "Side panel notes did not load",
@@ -195,13 +212,23 @@ test(
       ),
       false,
     );
+    $('[data-open="ORBIT-102"]').click();
+    assert.equal($('[data-quick-panel="notes"]').hidden, false);
+    assert.equal($("#quick-note-body").disabled, true);
     await w.loadSelectedPanel("notes");
     $("#quick-note-body").value = "Autosaved private draft";
     $("#quick-note-body").dispatchEvent(new w.Event("input"));
+    w.confirm = () => false;
+    $('[data-jira-view="ORBIT-102"]').click();
+    assert.equal($('[data-quick-panel="overview"]').hidden, false);
+    $('[data-open="ORBIT-102"]').click();
+    assert.equal($("#quick-note-body").value, "Autosaved private draft");
+    w.confirm = () => true;
+    $("#jira-quick-close").click();
+    $('[data-open="ORBIT-102"]').click();
     await until(
-      () =>
-        $("#personal-draft-status").textContent.includes("draft saved locally"),
-      "Autosave failed",
+      () => $("#personal-draft-status").textContent.includes("draft restored"),
+      "Pending draft did not persist and restore on immediate reopen",
     );
     const autosaved = await (
       await request("/api/issues/ORBIT-102/note-draft")
@@ -283,7 +310,10 @@ test(
     $('[data-quick-tab="activity"]').click();
     assert.equal($('[data-quick-panel="activity"]').hidden, false);
     $('[data-quick-tab="notes"]').click();
+    await w.loadSelectedPanel("notes");
+    const noteTicket = $("#jira-quick-key").textContent;
     $("#quick-note-body").value = "Side panel private note";
+    $("#quick-note-body").dispatchEvent(new w.Event("input"));
     $("#quick-note-form").dispatchEvent(
       new w.Event("submit", { bubbles: true, cancelable: true }),
     );
@@ -292,6 +322,12 @@ test(
       "Side panel note did not save",
     );
     assert.match($("#quick-notes").textContent, /Side panel private note/);
+    $("#jira-quick-close").click();
+    $(`[data-open="${noteTicket}"]`).click();
+    assert.equal($("#jira-quick-key").textContent, noteTicket);
+    await w.loadSelectedPanel("notes");
+    assert.match($("#quick-notes").textContent, /Side panel private note/);
+    assert.equal($("#quick-note-body").value, "");
     $("#personal-note-search").value = "nonexistent-123";
     $("#personal-note-search").dispatchEvent(new w.Event("input"));
     assert.match($("#quick-notes").textContent, /No matching private notes/);
@@ -627,6 +663,33 @@ test(
       () => $("#knowledge-results").textContent.includes("ORBIT-105"),
       "Discovery did not surface a matching historical Jira",
     );
+    const catalog = $("#knowledge-source-catalog");
+    catalog.open = true;
+    catalog.dispatchEvent(new w.Event("toggle"));
+    const sourceForm = catalog.querySelector("form");
+    await until(
+      () => !sourceForm.querySelector("button").disabled,
+      "Source catalog did not load",
+    );
+    sourceForm.elements.title.value = "Request validation source";
+    sourceForm.elements.reference.value = "TEST-GUIDE-16";
+    sourceForm.elements.version.value = "1.2";
+    sourceForm.elements.productScope.value = "Organizational customization";
+    sourceForm.elements.excerpt.value =
+      "The request validation wizard checks submitted requests.";
+    sourceForm.elements.authorized.checked = true;
+    sourceForm.dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () => Boolean($("#knowledge-source-state").textContent),
+      "The authorized source version did not appear in the catalog",
+    );
+    assert.match(
+      $("#knowledge-source-list").textContent,
+      /Request validation source/,
+      $("#knowledge-source-state").textContent,
+    );
     await w.draftRequest("/api/issues/ORBIT-103/context", "POST", {
       kind: "Word document",
       title: "UI documentation reference",
@@ -674,6 +737,14 @@ test(
       "Approved proposal did not reach the Word review",
     );
     $("[data-word-review-form]").elements.text.value = "";
+    $("#ticket-update-user-guide").click();
+    assert.equal($("#word-preview-dialog").open, true);
+    assert.match($("#word-draft-selected").textContent, /ORBIT-103/);
+    await until(
+      () => !$("#word-work-history-list").textContent.includes("Loading"),
+      "Word plan history did not load from Jira Docs",
+    );
+    $("#word-preview-close").click();
     const docForm = $("[data-doc-review]");
     docForm.elements.status.value = "Draft";
     docForm.elements.version.value = "0.1";
@@ -992,6 +1063,240 @@ test(
       () => pending.size === 0 && !$("#refresh-button").disabled,
       "Requests did not settle",
     );
+    $('[data-filter="documentation"]').click();
+    const selectDocumentation = $("#documentation-select-mode");
+    assert.ok(selectDocumentation.closest("#documentation-toolbar"));
+    const documentationActions = $(".documentation-toolbar-actions");
+    const documentationFilters = $(".documentation-filters");
+    assert.ok(documentationActions.contains($("#documentation-audit")));
+    assert.equal(documentationActions.nextElementSibling, documentationFilters);
+    assert.deepEqual(
+      Array.from(
+        documentationFilters.querySelectorAll("select"),
+        (select) => select.labels[0].querySelector("span").textContent,
+      ),
+      ["Project", "Release", "Status"],
+    );
+    assert.equal(
+      $("#documentation-toolbar").nextElementSibling,
+      $(".table-wrap"),
+    );
+    assert.equal(selectDocumentation.getAttribute("aria-expanded"), "false");
+    selectDocumentation.click();
+    assert.equal(selectDocumentation.getAttribute("aria-expanded"), "true");
+    assert.equal(
+      selectDocumentation.querySelector("span").textContent,
+      "Cancel selection",
+    );
+    const pendingTicket = $("[data-select-documentation]:not(:disabled)");
+    assert.ok(
+      pendingTicket,
+      "A pending documentation ticket should be selectable",
+    );
+    pendingTicket.click();
+    assert.equal($("#documentation-review").disabled, false);
+    $("#documentation-review").click();
+    assert.equal($("#word-preview-dialog").open, true);
+    assert.equal($("#word-document-file").hidden, false);
+    assert.equal($("#word-create-local-draft").disabled, true);
+    await until(
+      () => !$("#word-work-history-list").textContent.includes("Loading"),
+      "Word plan history did not load from the Documentation queue",
+    );
+    $("#word-preview-close").click();
+    const manualPlan = new FormData();
+    manualPlan.append("issueKeys", '["ORBIT-103"]');
+    manualPlan.append("manual", "yes");
+    manualPlan.append("document", fixture, "guide.docx");
+    const started = await request("/api/documentation/word-work", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+      body: manualPlan,
+    });
+    assert.equal(started.status, 201);
+    $("#documentation-word-history summary").click();
+    await until(
+      () => $("#documentation-version-history-list [data-open-word-plan]"),
+      "Saved Word plan missing from history",
+    );
+    $("#documentation-version-history-list [data-open-word-plan]").click();
+    await until(
+      () => $("[data-word-plan-add]"),
+      "Could not open the saved plan",
+    );
+    $("[data-word-plan-add]").click();
+    $("[data-word-op-text]").value = "Review pending requests before approval.";
+    $("[data-word-plan-render]").click();
+    await until(
+      () => $("#word-work-result [data-learning]"),
+      "The joint Word review and approval control did not appear",
+    );
+    const reviewDetails = $("#word-work-result [data-learning]");
+    const approvedFile = new FormData();
+    approvedFile.append("document", fixture, "approved.docx");
+    approvedFile.append("expectedVersion", "0");
+    approvedFile.append("approve", "yes");
+    const approved = await request(reviewDetails.dataset.learning, {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+      body: approvedFile,
+    });
+    assert.equal(approved.status, 201);
+    reviewDetails.open = true;
+    await until(
+      () => reviewDetails.querySelector("[data-learning-candidate]"),
+      "Candidate form did not appear in the completed review",
+    );
+    const candidateForm = reviewDetails.querySelector(
+      "[data-learning-candidate]",
+    );
+    candidateForm.elements.scope.value = "global";
+    candidateForm.elements.scope.dispatchEvent(
+      new w.Event("change", { bubbles: true }),
+    );
+    candidateForm.elements.guidance.value =
+      "Use the request register for the export procedure.";
+    candidateForm.dispatchEvent(
+      new w.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await until(
+      () => reviewDetails.querySelector('[data-learning-decision="validated"]'),
+      "Pending learning candidate was not saved",
+    );
+    reviewDetails.querySelector('[data-learning-decision="validated"]').click();
+    await until(
+      () => reviewDetails.querySelector('[data-learning-decision="revoked"]'),
+      "The learning decision did not update",
+    );
+    $("#word-preview-close").click();
+    $("#documentation-clear-selection").click();
+    $("#documentation-project").value = "ORBIT";
+    $("#documentation-project").dispatchEvent(
+      new w.Event("change", { bubbles: true }),
+    );
+    await until(
+      () => $('#documentation-version option[value="10001"]'),
+      "Project releases did not load",
+    );
+    $("#documentation-version").value = "10001";
+    $("#documentation-version").dispatchEvent(
+      new w.Event("change", { bubbles: true }),
+    );
+    await until(
+      () => !$("#documentation-select-all").disabled,
+      "Release ticket selection did not load",
+    );
+    assert.ok(
+      panelRequests.some(
+        (url) => url.startsWith("/api/issues?") && url.includes("pageToken="),
+      ),
+    );
+    $("#documentation-select-all").click();
+    const selected = [
+      ...w.document.querySelectorAll(
+        "#ticket-rows [data-select-documentation]:checked",
+      ),
+    ].map((item) => item.dataset.selectDocumentation);
+    assert.ok(
+      selected.length >= 2,
+      "Select All must find multiple eligible release tickets",
+    );
+    assert.ok(
+      selected.every((key) =>
+        ["ORBIT-102", "ORBIT-103", "ORBIT-105"].includes(key),
+      ),
+    );
+    const dropped = selected[0];
+    $(`[data-select-documentation="${dropped}"]`).click();
+    assert.match(
+      $("#documentation-selection-count").textContent,
+      new RegExp(`^${selected.length - 1} Jira`),
+    );
+    $(`[data-select-documentation="${dropped}"]`).click();
+    $("#documentation-review").click();
+    assert.equal($("#word-preview-title").textContent, "Update User Guide");
+    await until(() => $('#word-draft-base option[value^="stored:approved:"]'));
+    $("#word-draft-base").value = $(
+      '#word-draft-base option[value^="stored:approved:"]',
+    ).value;
+    $("#word-draft-base").dispatchEvent(
+      new w.Event("change", { bubbles: true }),
+    );
+    $("#word-work-manual").click();
+    await until(
+      () =>
+        $("#word-batch-progress").textContent.includes(
+          `${selected.length} of ${selected.length} batches analyzed`,
+        ),
+      "The release selection was not split across bounded batches",
+    );
+    $("#word-batch-progress [data-open-word-plan]").click();
+    await until(
+      () =>
+        $("#word-work-result").textContent.includes(
+          "3 visible tickets analyzed \u00b7 1 selected",
+        ),
+      "Release coverage and the selected Word batch were not distinguished",
+    );
+    $("#word-preview-close").click();
+    $("#documentation-audit").click();
+    assert.equal($("#word-preview-title").textContent, "Audit Documentation");
+    $("#word-audit-issues").value = "orbit-102";
+    $("#word-audit-issues").dispatchEvent(
+      new w.Event("input", { bubbles: true }),
+    );
+    await until(() => $('#word-draft-base option[value^="stored:approved:"]'));
+    $("#word-draft-base").value = $(
+      '#word-draft-base option[value^="stored:approved:"]',
+    ).value;
+    $("#word-draft-base").dispatchEvent(
+      new w.Event("change", { bubbles: true }),
+    );
+    $("#word-work-manual").click();
+    await until(
+      () => $("#word-work-result").textContent.includes("Guide audit"),
+      "The guide audit did not open inside the shared Word plan",
+    );
+    $("#word-preview-close").click();
+    await until(
+      () =>
+        $("#documentation-review-queue").textContent.includes(
+          "Audit Documentation",
+        ),
+      "The inline review queue did not refresh after the audit",
+    );
+    assert.match(
+      $("#documentation-review-queue").textContent,
+      /Release Documentation/,
+    );
+    assert.doesNotMatch(
+      $("#documentation-review-queue").textContent,
+      /approval version/,
+    );
+    if ($("#documentation-word-history").open)
+      $("#documentation-word-history summary").click();
+    $("#documentation-word-history summary").click();
+    await until(
+      () =>
+        $("#documentation-version-history-list").textContent.includes(
+          "Approved \u00b7 1 approval version",
+        ),
+      "Version history did not show the approved review",
+    );
+    w.openJiraQuickView("ORBIT-103");
+    await until(
+      () => $("#jira-quick-key").textContent === "ORBIT-103",
+      "The review ticket did not open",
+    );
+    const memory = $("#knowledge-learning-memory");
+    memory.open = true;
+    memory.dispatchEvent(new w.Event("toggle"));
+    await until(
+      () =>
+        $("#learning-library-results").textContent.includes("request register"),
+      "Learning Memory did not show the validated record",
+    );
+    await until(() => pending.size === 0, "Dashboard requests did not settle");
     assert.deepEqual(failures, []);
     assert.deepEqual(errors, []);
   },

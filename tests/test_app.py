@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import io
 import json
 import os
@@ -6,7 +7,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 os.environ["JIRA_DEMO_MODE"] = "1"
@@ -16,6 +17,7 @@ from ai_router import Router
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from jinja2 import FileSystemLoader
 from lxml import etree
 
 _original_catalog = Router.installed
@@ -549,6 +551,20 @@ class TrackerTests(unittest.TestCase):
                 },
                 503,
             )
+
+    def test_running_server_reloads_updated_workspace_template(self):
+        root = Path(self.temp.name)
+        template = root / "index.html"
+        template.write_text("<title>Old workspace</title>", encoding="utf-8")
+        original_mtime = template.stat().st_mtime
+        with (
+            patch.object(backend.app, "jinja_loader", FileSystemLoader(root)),
+            patch.object(backend.app.jinja_env, "cache", {}),
+        ):
+            self.assertIn(b"Old workspace", self.client.get("/").data)
+            template.write_text("<title>Updated workspace</title>", encoding="utf-8")
+            os.utime(template, (original_mtime + 2, original_mtime + 2))
+            self.assertIn(b"Updated workspace", self.client.get("/").data)
 
     def test_overview_does_not_fetch_comments(self):
         with patch.object(
@@ -2002,7 +2018,7 @@ class TrackerTests(unittest.TestCase):
             compare(original, proposed, ["Different document."])["outcome"], "uncertain"
         )
 
-    def test_word_inspect_preview_and_source_comments(self):
+    def test_word_inspect_and_legacy_preview(self):
         response = self.client.post(
             "/api/documentation/docx/inspect",
             data={"document": (self.word_bytes(), "guide.docx")},
@@ -2024,11 +2040,6 @@ class TrackerTests(unittest.TestCase):
         with ZipFile(io.BytesIO(response.data)) as archive:
             xml = etree.fromstring(archive.read("word/document.xml"))
             self.assertEqual(len(list(xml.iter(qn("w:ins")))), 1)
-        commented = backend.add_documentation_source_comments(
-            response.data, {"Only administrators can edit settings.": "ORBIT-102"}
-        )
-        with ZipFile(io.BytesIO(commented)) as archive:
-            self.assertIn(b"Source Jira: ORBIT-102", archive.read("word/comments.xml"))
         with backend.app.test_request_context():
             plan, error = backend.prepare_documentation_change(
                 self.word(), {"paragraphIndex": "2", "body": "Two\nparagraphs"}
@@ -2193,6 +2204,1254 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(downloaded.status_code, 200)
         self.assertTrue(downloaded.data.startswith(b"PK"))
         downloaded.close()
+
+    def test_batch_documentation_routes_and_reuses_validated_results(self):
+        fact = "Apenas administradores podem alterar as configurações."
+        guide = self.revision_guide()
+        guide.sections[0].header.paragraphs[0].text = "Original header"
+        original = self.word_bytes(guide).getvalue()
+        source = backend.jira_description_text(
+            demo_jira.jira_api_get("issue/ORBIT-102")["fields"]["description"]
+        )
+        evidence_id = next(
+            segment["id"]
+            for segment in backend.documentation_evidence_segments(source)
+            if segment["text"] == fact
+        )
+        summary = {
+            "summary": "Validação de pedidos",
+            "summary_evidence_ids": ["S1"],
+            "facts": [
+                {
+                    "text": "Only administrators can modify settings.",
+                    "evidence_ids": [evidence_id],
+                    "confidence": 1.0,
+                    "include_in_guide": True,
+                }
+            ],
+        }
+        proposal = {
+            "action": "insert",
+            "heading": "Validação de pedidos",
+            "after_text": "",
+            "target_text": "",
+            "new_text": fact,
+            "confidence": 1.0,
+            "covered_requirements": ["R1"],
+            "evidence": [fact],
+            "reason": "Confirmed requirement",
+        }
+
+        def generate(version, raw=original, extra=()):
+            return self.client.post(
+                "/api/documentation/drafts",
+                data={
+                    "document": (io.BytesIO(raw), "guide.docx"),
+                    "items": json.dumps(
+                        [{"key": "ORBIT-102", "version": version}, *extra]
+                    ),
+                },
+                headers=self.headers,
+            )
+
+        def restore(item):
+            self.call(
+                "PUT",
+                "/api/documentation/state",
+                {
+                    "state": "queued",
+                    "items": [item],
+                },
+            )
+            return item["version"] + 1
+
+        with (
+            patch.object(backend.requests, "post") as ollama,
+            patch.object(backend, "update_documentation_word_contents", return_value=0),
+        ):
+
+            def respond(*args, **kwargs):
+                result = (
+                    summary
+                    if "summary_evidence_ids" in kwargs["json"]["format"]["properties"]
+                    else proposal
+                )
+                response = Mock(status_code=200)
+                response.json.return_value = {
+                    "message": {"content": json.dumps(result)},
+                    "prompt_eval_count": 45,
+                    "eval_count": 19,
+                }
+                return response
+
+            ollama.side_effect = respond
+            first = generate(0, extra=[{"key": "ORBIT-105", "version": 0}])
+            self.assertEqual(first.status_code, 201, first.get_data(as_text=True))
+            self.assertEqual(
+                [item["state"] for item in first.json["items"]],
+                ["drafted", "exception"],
+                first.json["items"],
+            )
+            self.assertEqual(first.json["model"], "qwen3:4b")
+            call_count = ollama.call_count
+            self.assertGreaterEqual(call_count, 2)
+            for call in ollama.call_args_list:
+                self.assertFalse(call.kwargs["allow_redirects"])
+                self.assertLessEqual(call.kwargs["timeout"], 90)
+            downloaded = self.client.get(first.json["downloadUrl"])
+            with (
+                ZipFile(io.BytesIO(downloaded.data)) as output,
+                ZipFile(io.BytesIO(original)) as baseline,
+            ):
+                self.assertEqual(
+                    output.read("word/header1.xml"), baseline.read("word/header1.xml")
+                )
+                self.assertIn(
+                    b"Source Jira: ORBIT-102", output.read("word/comments.xml")
+                )
+                root = etree.fromstring(output.read("word/document.xml"))
+                self.assertTrue(
+                    any(
+                        node.find(qn("w:ins")) is not None
+                        for node in root.iter(qn("w:rPr"))
+                    )
+                )
+            downloaded.close()
+
+            second = generate(restore(first.json["items"][0]))
+            self.assertEqual(second.json["items"][0]["state"], "drafted")
+            self.assertEqual(ollama.call_count, call_count)
+            guide.sections[0].header.paragraphs[0].text = "Changed header"
+            with patch.object(
+                backend,
+                "update_documentation_word_contents",
+                side_effect=RuntimeError("Word unavailable"),
+            ):
+                third = generate(
+                    restore(second.json["items"][0]), self.word_bytes(guide).getvalue()
+                )
+            self.assertEqual(third.json["items"][0]["state"], "drafted")
+            self.assertIn("refresh the contents", third.json["wordWarning"])
+            self.assertFalse(third.json["tocUpdated"])
+            with self.client.get(third.json["downloadUrl"]) as download:
+                with ZipFile(io.BytesIO(download.data)) as archive:
+                    self.assertIn(
+                        b"Source Jira: ORBIT-102", archive.read("word/comments.xml")
+                    )
+            self.assertEqual(ollama.call_count, call_count + 2)
+
+            version = restore(third.json["items"][0])
+            with patch.object(Router, "installed", return_value={}):
+                unavailable = generate(version)
+            self.assertEqual(
+                unavailable.json["items"][0]["reason"], "local_model_unavailable"
+            )
+            self.assertEqual(ollama.call_count, call_count + 2)
+
+            version = unavailable.json["items"][0]["version"]
+            with patch("app.monotonic", return_value=-1000000000):
+                expired = generate(version)
+            self.assertIn("time limit", expired.json["items"][0]["detail"])
+            self.assertEqual(ollama.call_count, call_count + 2)
+
+            version = expired.json["items"][0]["version"]
+            settings = self.call("GET", "/api/intelligence/settings")["settings"]
+            self.call(
+                "PUT",
+                "/api/intelligence/settings",
+                {
+                    **settings,
+                    "disabledActions": ["Update Documentation"],
+                },
+            )
+            self.assertEqual(generate(version).status_code, 403)
+            self.assertEqual(ollama.call_count, call_count + 2)
+            self.call("PUT", "/api/intelligence/settings", settings)
+
+            proposal["heading"] = "Unsupported target"
+            with patch.object(
+                Router, "installed", return_value={"qwen3:4b": "new-digest"}
+            ):
+                invalid = generate(version)
+            self.assertEqual(
+                invalid.json["items"][0]["reason"], "invalid_section_target"
+            )
+            self.assertEqual(ollama.call_count, call_count + 4)
+
+        db = backend.get_db()
+        try:
+            executions = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM ai_executions WHERE task LIKE 'Documentation batch %'"
+                )
+            ]
+            self.assertTrue(any(row["method"] == "cache" for row in executions))
+            self.assertTrue(any(row["output_tokens"] == 19 for row in executions))
+            self.assertTrue(
+                any(row["reason"] == "workflow_budget" for row in executions)
+            )
+            self.assertNotIn(fact, json.dumps(executions))
+        finally:
+            db.close()
+
+    def test_documentation_run_preserves_batches_and_retries_only_the_failure(self):
+        root = "/api/documentation/word-work"
+        keys = ["ORBIT-102", "ORBIT-103", "ORBIT-105"]
+        with patch.dict(os.environ, {"AXIS_DOCUMENTATION_BATCH_LIMIT": "1"}):
+            response = self.client.post(
+                f"{root}/runs",
+                headers=self.headers,
+                data={
+                    "issueKeys": json.dumps(keys),
+                    "manual": "yes",
+                    "project": "ORBIT",
+                    "versionId": "10001",
+                    "document": (self.word_bytes(), "guide.docx"),
+                },
+            )
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        run = response.json
+        path = f"{root}/runs/{run['id']}"
+        self.assertEqual(
+            [batch["issueKeys"] for batch in run["batches"]], [[key] for key in keys]
+        )
+        self.assertEqual(backend.app.test_client().get(path).status_code, 404)
+        first = self.call("POST", f"{path}/1", {}, 201)["planId"]
+        provider = backend.jira_api_get
+
+        def unavailable(route, params=None):
+            if route == "issue/ORBIT-103":
+                raise RuntimeError("Unavailable for this attempt.")
+            return provider(route, params)
+
+        with patch.object(backend, "jira_api_get", side_effect=unavailable):
+            self.call("POST", f"{path}/2", {}, 404)
+        third = self.call("POST", f"{path}/3", {}, 201)["planId"]
+        batches = self.call("GET", path)["batches"]
+        self.assertEqual([batch["planId"] for batch in batches], [first, None, third])
+        self.assertTrue(batches[1]["error"])
+        second = self.call("POST", f"{path}/2", {}, 201)["planId"]
+        self.assertEqual(self.call("POST", f"{path}/1", {})["planId"], first)
+        self.assertEqual(self.call("POST", f"{path}/2", {})["planId"], second)
+        self.assertTrue(
+            all(not batch["error"] for batch in self.call("GET", path)["batches"])
+        )
+        self.assertEqual(len(self.call("GET", root + "?view=queue")["plans"]), 3)
+        hashes = {
+            self.call("GET", f"{root}/{plan}")["plan"]["documentHash"]
+            for plan in (first, second, third)
+        }
+        self.assertEqual(len(hashes), 1)
+
+    def test_release_documentation_paginates_and_keeps_word_batch_separate(self):
+        root = "/api/documentation/word-work"
+        versions = self.call("GET", f"{root}/releases?project=ORBIT")["versions"]
+        version = next(item for item in versions if item["id"] == "10001")
+        self.assertFalse(version["jiraReleased"])
+        self.call("GET", f"{root}/releases/10001?project=NOVA", status=404)
+        self.call("GET", f"{root}/releases/10001?project=ORBIT%20OR", status=400)
+        with (
+            patch.object(
+                backend,
+                "workspace_preferences",
+                return_value={
+                    "projects": [{"key": "ORBIT", "mode": "excluded"}],
+                },
+            ),
+            patch.object(backend, "jira_api_get") as jira,
+        ):
+            self.call("GET", f"{root}/releases?project=ORBIT", status=403)
+            jira.assert_not_called()
+        with patch("release_audit.PAGE_SIZE", 1):
+            path = f"{root}/releases/{version['id']}?project=ORBIT"
+            snapshot = self.call("GET", path)
+            self.assertEqual(
+                [member["key"] for member in snapshot["members"]],
+                ["ORBIT-102", "ORBIT-103", "ORBIT-105"],
+            )
+            self.assertNotIn("source", snapshot["members"][0])
+            with patch("release_audit.MAX_RELEASE_ISSUES", 2):
+                limited = self.call("GET", path)
+                self.assertTrue(limited["truncated"])
+                self.assertEqual(len(limited["members"]), 2)
+                complete = self.call("GET", path + "&all=1")
+                self.assertFalse(complete["truncated"])
+                self.assertEqual(len(complete["members"]), 3)
+
+        def analyze(key, *, manual="yes"):
+            return self.client.post(
+                root,
+                headers=self.headers,
+                data={
+                    "issueKeys": json.dumps([key]),
+                    "document": (self.word_bytes(), "guide.docx"),
+                    "mode": "release",
+                    "project": "ORBIT",
+                    "versionId": version["id"],
+                    "manual": manual,
+                },
+            )
+
+        self.assertEqual(analyze("ORBIT-101").status_code, 400)
+        with patch.object(backend.requests, "post") as model:
+            response = analyze("ORBIT-102")
+            model.assert_not_called()
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        plan = response.json["plan"]
+        release = plan["assessment"]
+        self.assertFalse(release["release"]["jiraReleased"])
+        self.assertEqual(len(release["members"]), 3)
+        self.assertEqual(
+            [m["key"] for m in release["members"] if m["selected"]], ["ORBIT-102"]
+        )
+        self.assertEqual(
+            next(
+                m["workflowStatus"]
+                for m in release["members"]
+                if m["key"] == "ORBIT-105"
+            ),
+            "Done",
+        )
+        plan_path = f"{root}/{plan['id']}"
+        self.assertEqual(self.call("GET", plan_path)["plan"]["assessment"], release)
+        section = next(item for item in plan["sections"] if item["level"] == 2)
+        edits = {
+            "operations": [
+                {
+                    "operation": "insert",
+                    "sectionId": section["id"],
+                    "blockIndex": -1,
+                    "text": "Review request validation before approval.",
+                    "issueKey": "ORBIT-102",
+                }
+            ]
+        }
+        original_api = backend.jira_api_get
+
+        def changed(path, params=None):
+            result = original_api(path, params)
+            if path == "search/jql" and "fixVersion" in params["jql"]:
+                for issue in result["issues"]:
+                    if issue["key"] == "ORBIT-105":
+                        issue["fields"]["status"]["name"] = "Reopened"
+            return result
+
+        with patch.object(backend, "jira_api_get", side_effect=changed):
+            self.call("POST", plan_path, edits, 409)
+
+        def hidden(path, params=None):
+            result = original_api(path, params)
+            if path == "search/jql" and "fixVersion" in params["jql"]:
+                result["issues"] = [
+                    item for item in result["issues"] if item["key"] != "ORBIT-105"
+                ]
+            return result
+
+        with patch.object(backend, "jira_api_get", side_effect=hidden):
+            self.call("GET", plan_path, status=409)
+        review = self.call("POST", plan_path, edits, 201)["plan"]["review"]
+        with self.client.get(review["downloadUrl"]) as response:
+            self.assertEqual(response.status_code, 200)
+            with ZipFile(io.BytesIO(response.data)) as output:
+                document = etree.fromstring(output.read("word/document.xml"))
+                self.assertTrue(list(document.iter(qn("w:ins"))))
+                self.assertIn(
+                    b"Source Jira: ORBIT-102", output.read("word/comments.xml")
+                )
+        pending = self.call("GET", root + "?view=queue")["plans"]
+        self.assertEqual(
+            [(item["kind"], item["status"]) for item in pending],
+            [("release", "pending")],
+        )
+        approved = self.client.post(
+            review["downloadUrl"] + "/learning",
+            headers=self.headers,
+            data={
+                "document": (self.word_bytes(), "approved.docx"),
+                "approve": "yes",
+                "expectedVersion": "0",
+            },
+        )
+        self.assertEqual(approved.status_code, 201, approved.get_data(as_text=True))
+        self.assertEqual(self.call("GET", root + "?view=queue")["plans"], [])
+        history = self.call("GET", root)["plans"]
+        self.assertEqual(
+            [(item["status"], item["approvalCount"]) for item in history],
+            [("approved", 1)],
+        )
+
+        def model(_, **request_data):
+            context = json.loads(request_data["json"]["messages"][1]["content"])
+            self.assertEqual(context["issueKey"], "ORBIT-102")
+            self.assertNotIn("ORBIT-105", json.dumps(context))
+            reply = Mock(status_code=200)
+            reply.json.return_value = {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "operations": [
+                                {
+                                    "operation": "no_change",
+                                    "sectionId": context["sections"][0]["id"],
+                                    "blockIndex": -1,
+                                    "text": "",
+                                    "existing": "",
+                                    "reason": "Verify section coverage during review.",
+                                    "uncertainty": "Production verification is pending.",
+                                    "evidence": [],
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+            return reply
+
+        with patch.object(backend.requests, "post", side_effect=model) as generate:
+            proposed = analyze("ORBIT-102", manual="")
+        self.assertEqual(proposed.status_code, 201, proposed.get_data(as_text=True))
+        generate.assert_called_once()
+        self.assertEqual(
+            proposed.json["plan"]["operations"][0]["operation"], "no_change"
+        )
+        with patch("release_audit.MAX_RELEASE_ISSUES", 1):
+            extended = analyze("ORBIT-105")
+            self.assertEqual(extended.status_code, 201, extended.get_data(as_text=True))
+            selected = extended.json["plan"]
+            self.assertEqual(
+                [item["key"] for item in selected["assessment"]["members"]],
+                ["ORBIT-102", "ORBIT-105"],
+            )
+            self.assertTrue(selected["assessment"]["truncated"])
+            self.assertEqual(
+                self.call("GET", f"{root}/{selected['id']}")["plan"]["issueKeys"],
+                ["ORBIT-105"],
+            )
+
+    def test_documentation_audit_flags_structure_and_evidence_without_ai(self):
+        root = "/api/documentation/word-work"
+        guide = Document()
+        guide.add_heading("Request validation", 1)
+        guide.add_paragraph("Review the submitted request before approval.")
+        guide.add_paragraph("The report is available in production.")
+        guide.add_paragraph("Users must submit requests before the approval process.")
+        guide.add_heading("Skipped level", 3)
+        guide.add_heading("Request validation", 1)
+        guide.add_paragraph("Review the submitted request before approval.")
+        original_api = backend.jira_api_get
+
+        def evidence(path, params=None):
+            result = original_api(path, params)
+            if path == "issue/ORBIT-102" and "description" in params["fields"]:
+                result["fields"]["description"] = (
+                    "Users must not submit requests before the approval process. "
+                    "Administrators must archive completed invoices after monthly reconciliation."
+                )
+            return result
+
+        with (
+            patch.object(backend, "jira_api_get", side_effect=evidence),
+            patch.object(backend.requests, "post") as model,
+        ):
+            response = self.client.post(
+                root,
+                headers=self.headers,
+                data={
+                    "issueKeys": '["ORBIT-102"]',
+                    "document": (self.word_bytes(guide), "audit.docx"),
+                    "mode": "audit",
+                    "manual": "yes",
+                },
+            )
+            model.assert_not_called()
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        plan = response.json["plan"]
+        report = plan["assessment"]
+        self.assertEqual(plan["operations"], [])
+        self.assertEqual(report["issuesChecked"], 1)
+        self.assertEqual(report["requirementsChecked"], 2)
+        self.assertEqual(report["findingCounts"]["Repeated paragraph"], 2)
+        self.assertEqual(report["findingCounts"]["Repeated heading"], 2)
+        for kind in (
+            "Heading level jump",
+            "Empty section",
+            "Production wording to verify",
+            "Possible contradiction",
+            "Potential evidence gap",
+        ):
+            self.assertIn(kind, report["findingCounts"])
+        self.assertTrue(
+            any(
+                item["issueKey"] == "ORBIT-102" and "invoices" in item["evidence"]
+                for item in report["findings"]
+            )
+        )
+        self.assertEqual(
+            self.call("GET", f"{root}/{plan['id']}")["plan"]["assessment"], report
+        )
+
+    def test_word_plan_combines_jiras_and_reuses_an_explicitly_approved_version(self):
+        root = "/api/documentation/word-work"
+        keys = ["ORBIT-102", "ORBIT-105"]
+        guide = self.word()
+        guide.add_heading("Other process", 1)
+        guide.add_paragraph("Keep this section unchanged.")
+        original = self.word_bytes(guide).getvalue()
+        self.call(
+            "POST",
+            f"/api/issues/{keys[0]}/context",
+            {
+                "kind": "Functional Specification",
+                "title": "Validação de pedidos",
+                "body": "Regras de configurações e validação de pedidos.",
+                "url": "https://example.invalid/request-spec",
+            },
+        )
+
+        def model(_, **request_data):
+            context = json.loads(request_data["json"]["messages"][1]["content"])
+            section = next(
+                s for s in context["sections"] if s["title"] == "Validação de pedidos"
+            )
+            paragraph = next(p for p in section["paragraphs"] if p["editable"])
+            citation, source = next(iter(context["jiraEvidence"].items()))
+            replacing = context["issueKey"] == keys[0]
+            change = {
+                "operation": "replace" if replacing else "insert",
+                "sectionId": section["id"],
+                "blockIndex": -1,
+                "existing": paragraph["text"] if replacing else "",
+                "text": "Administrators manage request settings."
+                if replacing
+                else "Export the current request list.",
+                "reason": "Record the Jira requirement in the guide.",
+                "uncertainty": "Deployment still needs verification.",
+                "evidence": [{"id": citation, "quote": source["text"][:80]}],
+                "referenceIds": list(context["references"])[:1],
+            }
+            recommendation = {
+                **change,
+                "operation": "manual" if replacing else "no_change",
+                "blockIndex": -1,
+                "text": "Review the section hierarchy in Word." if replacing else "",
+            }
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "message": {
+                    "content": json.dumps({"operations": [change, recommendation]})
+                }
+            }
+            return response
+
+        def analyze(**fields):
+            return self.client.post(
+                root,
+                headers=self.headers,
+                data={
+                    "issueKeys": json.dumps(keys),
+                    "document": (io.BytesIO(original), "guide.docx"),
+                    **fields,
+                },
+            )
+
+        with patch.dict(os.environ, {"AXIS_DOCUMENTATION_BATCH_LIMIT": "1"}):
+            self.assertEqual(analyze().status_code, 400)
+        with patch.object(backend.requests, "post", side_effect=model) as generate:
+            planned = analyze()
+        self.assertEqual(planned.status_code, 201, planned.get_data(as_text=True))
+        self.assertEqual(generate.call_count, 2)
+        plan = planned.json["plan"]
+        self.assertEqual(plan["issueKeys"], keys)
+        self.assertEqual(
+            [item["operation"] for item in plan["operations"]],
+            ["replace", "manual", "insert", "no_change"],
+        )
+        replacement, insertion = [plan["operations"][index] for index in (0, 2)]
+        self.assertTrue(replacement["existing"])
+        self.assertEqual(replacement["issueKey"], keys[0])
+        self.assertTrue(replacement["evidence"])
+        self.assertEqual(replacement["references"][0]["title"], "Validação de pedidos")
+        path = f"{root}/{plan['id']}"
+        self.call("POST", path, {"operations": [replacement, replacement]}, 400)
+        self.call(
+            "POST",
+            path,
+            {"operations": [{**insertion, "text": replacement["existing"]}]},
+            400,
+        )
+        from documentation_engine import jira_source
+
+        def stale(svc, key):
+            source = jira_source(svc, key)
+            return {**source, "releases": ["New evidence"]}
+
+        with patch("documentation_engine.jira_source", side_effect=stale):
+            self.call("POST", path, {"operations": [replacement]}, 409)
+        operations = [
+            replacement,
+            {
+                **insertion,
+                "text": "Select Export to download the current request list.",
+            },
+        ]
+        review = self.call("POST", path, {"operations": operations}, 201)["plan"][
+            "review"
+        ]
+        self.assertEqual(
+            self.call("POST", path, {"operations": operations})["plan"]["review"],
+            review,
+        )
+        self.call("POST", path, {"operations": [replacement]}, 409)
+        review_url = review["downloadUrl"]
+        with self.client.get(review_url) as response:
+            self.assertEqual(response.status_code, 200)
+            with ZipFile(io.BytesIO(response.data)) as output:
+                main = etree.fromstring(output.read("word/document.xml"))
+                self.assertTrue(list(main.iter(qn("w:ins"))))
+                self.assertTrue(list(main.iter(qn("w:del"))))
+                comments = output.read("word/comments.xml")
+                self.assertIn(b"Source Jira: ORBIT-102", comments)
+                self.assertIn(b"Source Jira: ORBIT-105", comments)
+        secondary = self.call("GET", f"{root}?issueKey={keys[1]}")["plans"]
+        self.assertEqual(secondary[0]["review"], review)
+
+        guide.add_paragraph("Human-reviewed clarification.")
+        approved = self.client.post(
+            review_url + "/learning",
+            headers=self.headers,
+            data={
+                "document": (self.word_bytes(guide), "approved.docx"),
+                "approve": "yes",
+                "expectedVersion": "0",
+            },
+        )
+        self.assertEqual(approved.status_code, 201, approved.get_data(as_text=True))
+        self.assertTrue(
+            approved.json["approval"]["comparison"]["proposalToApproved"]["count"]
+        )
+        stored = f"approved:{review['id']}:1"
+        reused = self.client.post(
+            root,
+            headers=self.headers,
+            data={
+                "issueKeys": '["ORBIT-103"]',
+                "source": stored,
+                "manual": "yes",
+            },
+        )
+        self.assertEqual(reused.status_code, 201, reused.get_data(as_text=True))
+        self.assertEqual(reused.json["plan"]["operations"], [])
+        self.assertEqual(
+            reused.json["plan"]["documentHash"],
+            approved.json["approval"]["comparison"]["hashes"]["approved"],
+        )
+        manual_path = f"{root}/{reused.json['plan']['id']}"
+        manual = self.call(
+            "POST", manual_path, {"operations": [], "manualReview": True}, 201
+        )
+        with self.client.get(manual["plan"]["review"]["downloadUrl"]) as copy:
+            self.assertEqual(
+                hashlib.sha256(copy.data).hexdigest(),
+                reused.json["plan"]["documentHash"],
+            )
+
+        jira = backend.jira_api_get
+
+        def denied(path, *args):
+            if path == "issue/ORBIT-105":
+                raise RuntimeError("Access denied")
+            return jira(path, *args)
+
+        with patch.object(backend, "jira_api_get", side_effect=denied):
+            self.assertEqual(self.client.get(review_url).status_code, 404)
+            self.assertEqual(self.client.get(review_url + "/learning").status_code, 404)
+            self.call("GET", f"{root}/{reused.json['plan']['id']}", status=404)
+
+    def test_word_knowledge_retrieval_is_authorized_versioned_and_used_before_inference(
+        self,
+    ):
+        key, origin = "ORBIT-102", "ORBIT-105"
+        catalog = f"/api/issues/{origin}/knowledge/sources"
+        plan_path = "/api/documentation/word-work"
+        source = {
+            "kind": "Broadcom User Guide",
+            "title": "Validação de pedidos e configurações",
+            "reference": "Clarity request administration",
+            "version": "16.3",
+            "url": "https://techdocs.broadcom.com/us/en/clarity.html",
+            "excerpt": "Os administradores alteram as configurações de validação de pedidos. O utilizador consulta pedidos.",
+        }
+
+        def import_source(path=catalog, **changes):
+            return self.client.post(
+                path,
+                headers=self.headers,
+                data={
+                    **source,
+                    "authorized": "yes",
+                    **changes,
+                },
+            )
+
+        self.assertEqual(import_source(authorized="").status_code, 403)
+        first = import_source()
+        self.assertEqual(first.status_code, 201, first.get_data(as_text=True))
+        self.assertEqual(
+            import_source(excerpt="Changed immutable source").status_code, 400
+        )
+        outside = "/api/issues/NOVA-201/knowledge/sources"
+        self.assertEqual(
+            import_source(outside, title="Private NOVA validation rules").status_code,
+            201,
+        )
+        note = Document()
+        note.add_heading("Validação de pedidos", 1)
+        note.add_paragraph(
+            "A validação de pedidos e configurações foi verificada no ambiente de produção da organização."
+        )
+        verified = import_source(
+            f"/api/issues/{key}/knowledge/sources",
+            kind="Production verification",
+            title="Validação de pedidos em produção",
+            reference="PROD-TEST-19",
+            version="2025.02",
+            url="",
+            productScope="Organizational customization",
+            verifiedOn="2025-02-01",
+            excerpt="",
+            document=(self.word_bytes(note), "verification.docx"),
+        )
+        self.assertEqual(verified.status_code, 201, verified.get_data(as_text=True))
+        self.call("POST", f"/api/issues/{key}/knowledge/sync", {})
+        from knowledge import retrieve_documentation
+
+        db = backend.get_db()
+        try:
+            linked = retrieve_documentation(
+                db, vars(backend), key, "zzznolexicalmatchzzz"
+            )
+            self.assertTrue(
+                any(
+                    row["issueKey"] == "ORBIT-101" and row["relationship"] == "Parent"
+                    for row in linked["results"]
+                )
+            )
+        finally:
+            db.close()
+        self.assertTrue(
+            any(
+                row["kind"] == "Broadcom User Guide"
+                for row in self.call(
+                    "POST",
+                    f"/api/issues/{key}/knowledge/discover",
+                    {"objective": "Validação de pedidos configurações"},
+                )["results"]
+            )
+        )
+        contexts, assert_production = [], True
+
+        def model(_, **call):
+            context = json.loads(call["json"]["messages"][1]["content"])
+            contexts.append(context)
+            result = context["references"]
+            vendor = next(
+                identifier
+                for identifier, ref in result.items()
+                if ref["kind"] == "Broadcom User Guide"
+            )
+            production = next(
+                identifier
+                for identifier, ref in result.items()
+                if ref["kind"] == "Production verification"
+            )
+            self.assertEqual(result[vendor]["productScope"], "Standard Clarity")
+            self.assertEqual(result[vendor]["productionEvidence"], "Unverified")
+            self.assertEqual(
+                result[production]["productScope"], "Organizational customization"
+            )
+            self.assertEqual(result[production]["verifiedOn"], "2025-02-01")
+            self.assertFalse(any("NOVA" in ref["title"] for ref in result.values()))
+            self.assertTrue(
+                any(ref["kind"] == "Historical Jira" for ref in result.values())
+            )
+            self.assertLessEqual(len(result), 6)
+            self.assertTrue(all(len(ref["text"]) <= 350 for ref in result.values()))
+            section = next(
+                section
+                for section in context["sections"]
+                if section["title"] == "Validação de pedidos"
+            )
+            citation, evidence = next(iter(context["jiraEvidence"].items()))
+            change = {
+                "operation": "insert",
+                "sectionId": section["id"],
+                "blockIndex": -1,
+                "text": "Request validation is deployed in production."
+                if assert_production
+                else "Os administradores gerem configura??es de valida??o de pedidos.",
+                "reason": "Document the request setting access rule.",
+                "uncertainty": "",
+                "evidence": [{"id": citation, "quote": evidence["text"][:100]}],
+                "referenceIds": [vendor] if assert_production else [vendor, production],
+            }
+            changes = [change]
+            if not assert_production:
+                alternate = next(
+                    other
+                    for other in context["sections"]
+                    if other["id"] != section["id"]
+                )
+                changes.extend(
+                    [
+                        {
+                            **change,
+                            "operation": "replace",
+                            "sectionId": alternate["id"],
+                        },
+                        {
+                            **change,
+                            "sectionId": alternate["id"],
+                            "text": "These settings are updated separately.",
+                        },
+                    ]
+                )
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "message": {"content": json.dumps({"operations": changes})}
+            }
+            return response
+
+        original = self.word_bytes().getvalue()
+
+        def plan():
+            response = self.client.post(
+                plan_path,
+                headers=self.headers,
+                data={
+                    "issueKeys": json.dumps([key]),
+                    "document": (io.BytesIO(original), "guide.docx"),
+                },
+            )
+            self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+            return response.json["plan"]
+
+        with patch.object(backend.requests, "post", side_effect=model) as ollama:
+            rejected = plan()
+            self.assertFalse(rejected["operations"])
+            self.assertTrue(rejected["warnings"])
+            assert_production = False
+            before = plan()
+            self.assertEqual(len(before["operations"]), 1)
+            self.assertTrue(any("omitted" in warning for warning in before["warnings"]))
+            self.assertEqual(
+                before["operations"][0]["references"][0]["version"], "16.3"
+            )
+            plan()
+            self.assertEqual(ollama.call_count, 2)
+            updated = import_source(
+                version="16.4",
+                excerpt=source["excerpt"] + " A regra mantém-se na versão atualizada.",
+            )
+            self.assertEqual(updated.status_code, 201)
+            self.call(
+                "POST",
+                f"{plan_path}/{before['id']}",
+                {"operations": before["operations"]},
+                409,
+            )
+            after = plan()
+            self.assertEqual(after["operations"][0]["references"][0]["version"], "16.4")
+            self.assertEqual(ollama.call_count, 3)
+
+        review = self.call(
+            "POST",
+            f"{plan_path}/{after['id']}",
+            {"operations": after["operations"]},
+            201,
+        )["plan"]["review"]
+        with self.client.get(review["downloadUrl"]) as download:
+            with ZipFile(io.BytesIO(download.data)) as docx:
+                self.assertIn(b"16.4", docx.read("word/comments.xml"))
+        real_jira = backend.jira_api_get
+
+        def denied(path, *args):
+            if path == f"issue/{origin}":
+                raise RuntimeError("Access revoked")
+            return real_jira(path, *args)
+
+        with patch.object(backend, "jira_api_get", side_effect=denied):
+            self.call("GET", f"{plan_path}/{after['id']}", status=404)
+            self.assertEqual(self.client.get(review["downloadUrl"]).status_code, 404)
+        self.call("DELETE", catalog, {"id": updated.json["id"], "version": "16.4"})
+        listed = self.call("GET", f"/api/issues/{key}/knowledge/sources")["sources"]
+        self.assertFalse(any(item["kind"] == "Broadcom User Guide" for item in listed))
+        with backend.get_db() as db:
+            versions = db.execute(
+                "SELECT version FROM knowledge_sources WHERE source_id=? ORDER BY version",
+                (updated.json["id"],),
+            ).fetchall()
+            self.assertEqual([row[0] for row in versions], ["16.3", "16.4"])
+        db.close()
+
+    def test_structural_word_learning_classifies_all_relevant_differences(self):
+        from word_comparison import PARA_ID, compare_structure
+
+        def guide(version):
+            document = Document()
+
+            def paragraph(text, identifier, bold=False):
+                value = document.add_paragraph()
+                value._p.set(PARA_ID, f"{identifier:08X}")
+                value.add_run(text).bold = bold
+
+            document.add_heading("Requests", 1)
+            paragraph(
+                "Open the request." if version == 1 else "Open the current request.", 10
+            )
+            paragraph(
+                "Use the workflow list." if version == 2 else "See the request list.",
+                11,
+            )
+            paragraph(
+                {
+                    1: "Only administrators may reopen requests.",
+                    2: "Only staff may reopen requests.",
+                    3: "Only designated administrators may reopen requests.",
+                }[version],
+                12,
+            )
+            paragraph(
+                "Vendor ID is shown on each request."
+                if version == 3
+                else "Supplier ID is shown on each request.",
+                13,
+            )
+            paragraph("Formatting example for requests.", 14, bold=version == 3)
+            if version == 2:
+                paragraph("Use the register to check archived requests.", 15)
+                paragraph("Legacy extra reminder.", 16)
+            heading = document.add_heading("Request register", 2 if version == 3 else 1)
+            heading._p.set(PARA_ID, "00000021")
+            if version == 3:
+                paragraph("Use the register to check archived requests.", 15)
+                document.add_heading("Archived cases", 3)
+                paragraph("The archive retains requests for 90 days.", 17)
+            table = document.add_table(rows=1, cols=1)
+            table.cell(0, 0).text = (
+                "Approved table data." if version == 3 else "Original table data."
+            )
+            return document
+
+        comparisons = compare_structure(*(guide(version) for version in (1, 2, 3)))
+        changes = comparisons["proposalToApproved"]["changes"]
+        self.assertTrue(
+            {"placement", "structure", "functional", "terminology", "aesthetic"}
+            <= {row["category"] for row in changes}
+        )
+        self.assertTrue(any(row["after"] and row["after"]["table"] for row in changes))
+        moved = next(row for row in changes if row["category"] == "placement")
+        self.assertEqual(moved["before"]["section"], "Requests")
+        self.assertIn("Request register", moved["after"]["section"])
+        outcomes = {
+            row["outcome"] for row in comparisons["originalToProposal"]["changes"]
+        }
+        self.assertTrue({"accepted", "rejected", "modified"} <= outcomes)
+
+    def test_validated_word_learning_changes_a_relevant_cross_ticket_proposal(self):
+        root = "/api/documentation/word-work"
+        a, b = "ORBIT-102", "ORBIT-105"
+        guide = Document()
+        guide.add_heading("Request overview", 1)
+        guide.add_paragraph("Review the request details here.")
+        guide.add_heading("Request register", 1)
+        guide.add_paragraph("The request register keeps submitted requests.")
+        guide.add_heading("Other procedures", 1)
+        guide.add_paragraph("End of the guide.")
+        original = self.word_bytes(guide).getvalue()
+        calls = []
+
+        def model(_, **payload):
+            context = json.loads(payload["json"]["messages"][1]["content"])
+            calls.append(context)
+            learned = [
+                key
+                for key, value in context["references"].items()
+                if value["learningCategory"] == "placement"
+            ]
+            target = "Request register" if learned else "Request overview"
+            section = next(
+                section for section in context["sections"] if section["title"] == target
+            )
+            citation, evidence = next(iter(context["jiraEvidence"].items()))
+            body = (
+                "Review pending requests in the request register."
+                if context["issueKey"] == a
+                else (
+                    "Only administrators can export validated requests from the request register."
+                )
+            )
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "operations": [
+                                {
+                                    "operation": "insert",
+                                    "sectionId": section["id"],
+                                    "blockIndex": -1,
+                                    "text": body,
+                                    "reason": "Document the applicable request procedure.",
+                                    "uncertainty": "",
+                                    "evidence": [
+                                        {"id": citation, "quote": evidence["text"][:80]}
+                                    ],
+                                    "referenceIds": learned,
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+            return response
+
+        def analyze(key, **fields):
+            response = self.client.post(
+                root,
+                headers=self.headers,
+                data={"issueKeys": json.dumps([key]), **fields},
+            )
+            self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+            return response.json["plan"]
+
+        with patch.object(backend.requests, "post", side_effect=model):
+            first = analyze(a, document=(io.BytesIO(original), "requests.docx"))
+            self.assertEqual(first["operations"][0]["sectionTitle"], "Request overview")
+            review = self.call(
+                "POST",
+                f"{root}/{first['id']}",
+                {"operations": first["operations"]},
+                201,
+            )["plan"]["review"]
+            proposed_text = first["operations"][0]["text"]
+            new = guide.add_paragraph(proposed_text)
+            guide.paragraphs[4]._p.addprevious(new._p)
+            learning = review["downloadUrl"] + "/learning"
+            approval = self.client.post(
+                learning,
+                headers=self.headers,
+                data={
+                    "document": (self.word_bytes(guide), "requests-approved.docx"),
+                    "approve": "yes",
+                    "expectedVersion": "0",
+                },
+            )
+            self.assertEqual(approval.status_code, 201, approval.get_data(as_text=True))
+            moved = next(
+                item
+                for item in approval.json["approval"]["candidates"]
+                if item["category"] == "placement"
+            )
+            self.assertEqual(moved["state"], "pending")
+            self.assertEqual(moved["scope"], "document")
+            self.assertEqual(
+                moved["provenance"]["change"]["after"]["section"], "Request register"
+            )
+            source = f"approved:{review['id']}:1"
+            before = analyze(b, source=source)
+            baseline_context = calls[-1]
+            candidate = f"{learning}/candidates/{moved['id']}"
+            self.call(
+                "PATCH",
+                candidate,
+                {"approvalVersion": 1, "version": 1, "state": "validated"},
+            )
+            after = analyze(b, source=source)
+            learned_context = calls[-1]
+            self.assertEqual(
+                before["operations"][0]["sectionTitle"], "Request overview"
+            )
+            self.assertEqual(after["operations"][0]["sectionTitle"], "Request register")
+            self.assertEqual(
+                after["operations"][0]["references"][0]["learningScope"],
+                "Specific document",
+            )
+            self.assertEqual(
+                {
+                    key: value
+                    for key, value in baseline_context.items()
+                    if key != "references"
+                },
+                {
+                    key: value
+                    for key, value in learned_context.items()
+                    if key != "references"
+                },
+            )
+            self.assertEqual(
+                [value["id"] for value in baseline_context["references"].values()],
+                [
+                    value["id"]
+                    for value in learned_context["references"].values()
+                    if not value["learningCategory"]
+                ],
+            )
+            searched = self.call(
+                "GET", f"/api/issues/{b}/knowledge/learning?q=request+register"
+            )
+            self.assertEqual(searched["items"][0]["id"], moved["id"])
+            edit = self.call(
+                "PATCH",
+                candidate,
+                {
+                    "approvalVersion": 1,
+                    "version": 2,
+                    "guidance": "Place request guidance under Request register.",
+                    "scope": "product",
+                    "scopeValue": "Clarity",
+                },
+            )["candidates"][0]
+            self.assertEqual(edit["state"], "pending")
+            self.assertEqual(
+                edit["history"][-1]["snapshot"]["guidance"], moved["guidance"]
+            )
+            self.call(
+                "POST",
+                f"{root}/{after['id']}",
+                {"operations": after["operations"]},
+                409,
+            )
+            self.call(
+                "PATCH",
+                candidate,
+                {"approvalVersion": 1, "version": 3, "state": "validated"},
+            )
+            different = analyze(b, source=source)
+            self.assertEqual(
+                different["operations"][0]["sectionTitle"], "Request overview"
+            )
+            product = analyze(b, source=source, learningProfile='{"product":"Clarity"}')
+            self.assertEqual(
+                product["operations"][0]["sectionTitle"], "Request register"
+            )
+            self.call(
+                "PATCH",
+                candidate,
+                {"approvalVersion": 1, "version": 4, "state": "superseded"},
+            )
+            self.call(
+                "POST",
+                f"{root}/{product['id']}",
+                {"operations": product["operations"]},
+                409,
+            )
+
+        functional = self.call(
+            "POST",
+            learning + "/candidates",
+            {
+                "approvalVersion": 1,
+                "category": "functional",
+                "scope": "global",
+                "guidance": "Only administrators may export validated requests.",
+            },
+        )["candidates"][0]
+        functional_url = f"{learning}/candidates/{functional['id']}"
+        self.call(
+            "PATCH",
+            functional_url,
+            {"approvalVersion": 1, "version": 1, "state": "validated"},
+            400,
+        )
+        self.call(
+            "PATCH",
+            functional_url,
+            {
+                "approvalVersion": 1,
+                "version": 1,
+                "state": "validated",
+                "functionalConfirmation": True,
+            },
+        )
+        duplicate = self.call(
+            "POST",
+            learning + "/candidates",
+            {
+                "approvalVersion": 1,
+                "category": "functional",
+                "scope": "global",
+                "guidance": "Only administrators may export validated requests.",
+            },
+        )["candidates"][0]
+        self.call(
+            "PATCH",
+            f"{learning}/candidates/{duplicate['id']}",
+            {
+                "approvalVersion": 1,
+                "version": 1,
+                "state": "validated",
+                "functionalConfirmation": True,
+            },
+            409,
+        )
+        self.call(
+            "PATCH",
+            functional_url,
+            {"approvalVersion": 1, "version": 2, "state": "revoked"},
+        )
+        quotation = "Apenas administradores podem alterar as configurações."
+        quoted = self.call(
+            "POST",
+            learning + "/candidates",
+            {
+                "approvalVersion": 1,
+                "category": "functional",
+                "scope": "global",
+                "guidance": quotation,
+            },
+        )["candidates"][0]
+        self.call(
+            "PATCH",
+            f"{learning}/candidates/{quoted['id']}",
+            {
+                "approvalVersion": 1,
+                "version": 1,
+                "state": "validated",
+                "evidenceQuote": quotation,
+            },
+        )
+        from knowledge import retrieve_documentation
+
+        def retrieved():
+            db = backend.get_db()
+            try:
+                return {
+                    item["sourceId"]
+                    for item in retrieve_documentation(db, vars(backend), b, quotation)[
+                        "results"
+                    ]
+                }
+            finally:
+                db.close()
+
+        self.assertIn(f"learning:{quoted['id']}", retrieved())
+        jira = backend.jira_api_get
+
+        def newer(path, *args):
+            result = jira(path, *args)
+            if path == f"issue/{a}":
+                result["fields"]["updated"] = "2030-01-01T00:00:00Z"
+            return result
+
+        with patch.object(backend, "jira_api_get", side_effect=newer):
+            self.assertNotIn(f"learning:{quoted['id']}", retrieved())
+            items = self.call(
+                "GET", f"/api/issues/{b}/knowledge/learning?q=administradores"
+            )["items"]
+            self.assertTrue(
+                next(item for item in items if item["id"] == quoted["id"])["outdated"]
+            )
 
     def test_all_literal_regexes_compile(self):
         tree = ast.parse(Path(backend.__file__).read_text(encoding="utf-8"))

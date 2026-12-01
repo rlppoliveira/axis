@@ -1,6 +1,6 @@
 ﻿/* Personal workspace, using the existing private-note repository. */
 const personalDrafts = new Map();
-let personalDraftTimer;
+const personalDraftTimers = new Map();
 function noteTags(note) {
   try {
     return JSON.parse(note.tags || "[]");
@@ -62,6 +62,7 @@ function renderPersonalNotes() {
       .join("") || "<li>No matching private notes.</li>";
 }
 async function loadPersonalDraft(key, serial) {
+  flushPersonalDraft(key);
   const pending = personalDrafts.get(key)?.chain;
   if (pending) await pending.catch(() => {});
   const result = await draftRequest(
@@ -71,6 +72,8 @@ async function loadPersonalDraft(key, serial) {
   personalDrafts.set(key, { ...result.draft, chain: Promise.resolve() });
   if (!$("#quick-note-body").value)
     $("#quick-note-body").value = result.draft.body;
+  $("#quick-note-body").disabled = false;
+  $("#quick-note-save").disabled = false;
   $("#personal-draft-status").textContent = result.draft.body
     ? "Private draft restored."
     : "Private · autosaves locally as a draft.";
@@ -114,8 +117,16 @@ function queuePersonalDraft(key, body) {
   return entry.chain;
 }
 async function clearPersonalDraft(key) {
-  clearTimeout(personalDraftTimer);
+  clearTimeout(personalDraftTimers.get(key)?.timer);
+  personalDraftTimers.delete(key);
   await queuePersonalDraft(key, "");
+}
+function flushPersonalDraft(key) {
+  const draft = personalDraftTimers.get(key);
+  if (!draft) return;
+  clearTimeout(draft.timer);
+  personalDraftTimers.delete(key);
+  queuePersonalDraft(key, draft.body).catch(() => {});
 }
 const noteSearch = document.createElement("input");
 noteSearch.id = "personal-note-search";
@@ -132,14 +143,14 @@ draftStatus.setAttribute("role", "status");
 $("#quick-note-form").after(draftStatus);
 $("#quick-note-body").maxLength = 4000;
 $("#quick-note-body").addEventListener("input", () => {
-  clearTimeout(personalDraftTimer);
   const key = sideEditor.key,
     body = $("#quick-note-body").value;
+  clearTimeout(personalDraftTimers.get(key)?.timer);
   $("#personal-draft-status").textContent = "Saving private draft…";
-  personalDraftTimer = setTimeout(
-    () => queuePersonalDraft(key, body).catch(() => {}),
-    700,
-  );
+  personalDraftTimers.set(key, {
+    body,
+    timer: setTimeout(() => flushPersonalDraft(key), 700),
+  });
 });
 $("#quick-notes").addEventListener("change", (event) => {
   const input = event.target;

@@ -238,6 +238,626 @@ function wordReviewLink(review) {
     </details></article>`;
 }
 
+const wordWorkPath = "/api/documentation/word-work";
+const wordWorkResult = $("#word-work-result");
+const wordOperations = {
+  insert: "Insert paragraph",
+  replace: "Replace paragraph",
+  heading: "Add heading",
+  subheading: "Add subheading",
+};
+let currentWordPlan = null;
+let wordWorkSequence = 0;
+
+const wordWorkModeLabels = {
+  update: "Update User Guide",
+  release: "Release Documentation",
+  audit: "Audit Documentation",
+  history: "Version History",
+};
+
+let wordRun = null;
+let wordRunActive = false;
+let wordRunPaused = false;
+const wordRunStorageKey = "axis-word-batch-run";
+
+async function openWordWork(
+  items,
+  issueKey = "",
+  mode = "update",
+  dashboard = null,
+) {
+  const dialog = $("#word-preview-dialog");
+  const sequence = ++wordWorkSequence;
+  wordBatchState.items = items;
+  wordBatchState.issueKey = issueKey;
+  wordBatchState.mode = mode;
+  wordBatchState.dashboard = dashboard;
+  wordRun = null;
+  $("#word-batch-progress").hidden = true;
+  const showSource = items.length || mode === "audit";
+  currentWordPlan = null;
+  wordWorkResult.replaceChildren();
+  $("#word-preview-feedback").textContent = "";
+  $("#word-preview-title").textContent =
+    wordWorkModeLabels[showSource ? mode : "history"];
+  $("#word-preview-key").textContent = "Documentation";
+  $("#word-draft-selected").textContent = items
+    .map(({ key, summary }) => (summary ? `${key} · ${summary}` : key))
+    .join("\n");
+  $("#word-document-file").value = "";
+  $("#word-learning-profile").open = false;
+  document.querySelectorAll("[data-learning-profile]").forEach((field) => {
+    field.value = "";
+  });
+  const select = $("#word-draft-base");
+  select.replaceChildren(new Option("Upload a guide", ""));
+  $("#word-work-source").hidden = !showSource;
+  $("#word-audit-controls").hidden = mode !== "audit";
+  $("#word-audit-issues").value = items.map(({ key }) => key).join(", ");
+  $("#word-work-history").open = !showSource;
+  $("#word-work-history-list").textContent = "Loading history…";
+  updateWordWorkSource();
+  if (!dialog.open) dialog.showModal();
+  try {
+    const query = new URLSearchParams();
+    if (issueKey) query.set("issueKey", issueKey);
+    const result = await draftRequest(
+      query.size ? `${wordWorkPath}?${query}` : wordWorkPath,
+    );
+    if (sequence !== wordWorkSequence || !dialog.open) return;
+    result.sources.forEach((source) => {
+      const type = source.id.startsWith("approved:") ? "Approved" : "Original";
+      select.add(
+        new Option(
+          `${type} · ${source.filename} · ${source.issue_key}`,
+          `stored:${source.id}`,
+        ),
+      );
+    });
+    if (
+      !issueKey &&
+      mode === "update" &&
+      !dashboard?.versionId &&
+      items.length <= (state.documentationBatchLimit || 5)
+    ) {
+      currentDocumentationDrafts().forEach((batch) =>
+        select.add(
+          new Option(
+            `Continue existing draft · ${batch.source_filename}`,
+            `legacy:${batch.id}`,
+          ),
+        ),
+      );
+    }
+    $("#word-work-history-list").innerHTML = wordHistoryCards(result.plans);
+  } catch (error) {
+    if (sequence === wordWorkSequence)
+      $("#word-work-history-list").textContent = error.message;
+  }
+}
+
+function wordHistoryCards(plans) {
+  return (
+    plans
+      .map(
+        (plan) => `<article class="context-entry">
+        <strong>${escapeHtml(plan.filename)}</strong>
+        <p>${escapeHtml(plan.issueKeys.join(", "))} · ${escapeHtml(formatNoteTimestamp(plan.createdAt))}</p>
+        <p class="panel-hint">${escapeHtml(wordWorkModeLabels[plan.kind] || wordWorkModeLabels.update)} · ${plan.status === "approved" ? `Approved · ${plan.approvalCount} approval version(s)` : plan.status === "pending" ? "Awaiting approval" : "Plan prepared"}</p>
+        ${plan.review ? wordReviewLink(plan.review) : ""}
+        ${!plan.review || plan.kind !== "update" ? `<button type="button" class="history-button" data-open-word-plan="${escapeHtml(plan.id)}">${plan.review ? "Open assessment" : "Open proposed changes"}</button>` : ""}
+      </article>`,
+      )
+      .join("") || '<p class="panel-hint">No Word review plans yet.</p>'
+  );
+}
+
+async function refreshDocumentationReviews() {
+  const queue = $("#documentation-review-queue");
+  $("#documentation-resume-run").hidden =
+    !sessionStorage.getItem(wordRunStorageKey);
+  if ($("#documentation-word-history").open) void refreshDocumentationHistory();
+  try {
+    const { plans } = await draftRequest(`${wordWorkPath}?view=queue`);
+    queue.innerHTML = wordHistoryCards(plans);
+  } catch (error) {
+    queue.textContent = error.message;
+  }
+}
+
+function wordWorkKeys() {
+  if (wordBatchState.mode === "audit")
+    return [
+      ...new Set(
+        $("#word-audit-issues")
+          .value.toUpperCase()
+          .split(/[\s,]+/)
+          .filter(Boolean),
+      ),
+    ];
+  return wordBatchState.items.map(({ key }) => key);
+}
+
+function updateWordWorkSource() {
+  const source = $("#word-draft-base").value;
+  wordBatchState.baseDraftId = source.startsWith("legacy:")
+    ? source.slice(7)
+    : "";
+  $("#word-upload-source").hidden = Boolean(source);
+  const keys = wordWorkKeys();
+  const disabled =
+    documentationState.busy ||
+    !keys.length ||
+    (!wordBatchState.dashboard &&
+      keys.length > (state.documentationBatchLimit || 5)) ||
+    keys.some((key) => !/^[A-Z][A-Z0-9_]*-\d+$/.test(key)) ||
+    (!source && !$("#word-document-file").files?.[0]);
+  $("#word-create-local-draft").disabled = disabled;
+  $("#word-create-local-draft").textContent = wordBatchState.baseDraftId
+    ? "Continue existing draft"
+    : "Analyze and propose changes";
+  const manual = $("#word-work-manual");
+  manual.disabled = disabled || Boolean(wordBatchState.baseDraftId);
+  manual.textContent = wordBatchState.dashboard?.versionId
+    ? "Analyze release without AI"
+    : wordBatchState.mode === "audit"
+      ? "Audit without AI"
+      : "Prepare manual changes";
+}
+
+function closeWordWork() {
+  if (documentationState.busy) return;
+  ++wordWorkSequence;
+  $("#word-preview-dialog").close();
+  if (state.filter === "documentation") void refreshDocumentationReviews();
+}
+
+async function runWordWork(message, action) {
+  if (documentationState.busy) return;
+  documentationState.busy = true;
+  $("#word-preview-feedback").textContent = message;
+  $("#word-preview-close").disabled = true;
+  $("#word-draft-base").disabled = true;
+  $("#word-document-file").disabled = true;
+  updateWordWorkSource();
+  try {
+    await action();
+  } catch (error) {
+    $("#word-preview-feedback").textContent = error.message;
+  } finally {
+    documentationState.busy = false;
+    $("#word-preview-close").disabled = false;
+    $("#word-draft-base").disabled = false;
+    $("#word-document-file").disabled = false;
+    updateWordWorkSource();
+    if (wordRun) renderWordRun();
+  }
+}
+
+async function analyzeWordWork(manual) {
+  if (wordBatchState.baseDraftId && !manual) {
+    await updateSelectedWordAutomatically();
+    return;
+  }
+  const source = $("#word-draft-base").value;
+  const file = $("#word-document-file").files?.[0];
+  const keys = wordWorkKeys();
+  if (!keys.length || (!source && !file)) return;
+  await runWordWork(
+    manual ? "Reading the guide…" : "Analyzing the guide with the local model…",
+    async () => {
+      const data = new FormData();
+      const labels = Object.fromEntries(
+        [...document.querySelectorAll("[data-learning-profile]")].map(
+          (field) => [field.dataset.learningProfile, field.value],
+        ),
+      );
+      data.append("learningProfile", JSON.stringify(labels));
+      data.append("issueKeys", JSON.stringify(keys));
+      data.append("mode", wordBatchState.mode);
+      if (wordBatchState.dashboard?.versionId) {
+        data.set("mode", "release");
+        data.append("project", wordBatchState.dashboard.project);
+        data.append("versionId", wordBatchState.dashboard.versionId);
+      }
+      if (source.startsWith("stored:")) data.append("source", source.slice(7));
+      else data.append("document", file);
+      if (manual) data.append("manual", "yes");
+      if (
+        wordBatchState.dashboard &&
+        keys.length > (state.documentationBatchLimit || 5)
+      ) {
+        wordRun = await draftRequest(`${wordWorkPath}/runs`, "POST", data);
+        sessionStorage.setItem(wordRunStorageKey, wordRun.id);
+        $("#word-work-source").hidden = true;
+        await executeWordBatches(wordRun.batches);
+        return;
+      }
+      const { plan } = await draftRequest(wordWorkPath, "POST", data);
+      renderWordWorkPlan(plan);
+    },
+  );
+}
+
+function renderWordRun() {
+  const container = $("#word-batch-progress");
+  container.hidden = false;
+  const complete = wordRun.batches.filter(({ planId }) => planId).length;
+  container.innerHTML = `<h3>${escapeHtml(wordRun.filename)}</h3>
+    <p role="status">${complete} of ${wordRun.batches.length} batches analyzed</p>
+    ${wordRunActive ? `<button class="history-button" type="button" data-word-run-pause ${wordRunPaused ? "disabled" : ""}>Pause after this batch</button>` : ""}
+    <button class="history-button" type="button" data-word-run-continue ${documentationState.busy || complete === wordRun.batches.length ? "disabled" : ""}>Analyze remaining batches</button>
+    ${wordRun.batches
+      .map(
+        ({
+          number,
+          issueKeys,
+          planId,
+          error,
+        }) => `<article class="context-entry">
+      <strong>Batch ${number}</strong><p>${escapeHtml(issueKeys.join(", "))}</p>
+      ${error ? `<p>${escapeHtml(error)}</p>` : ""}
+      ${
+        planId
+          ? `<button class="history-button" type="button" data-open-word-plan="${escapeHtml(planId)}" ${documentationState.busy ? "disabled" : ""}>Open proposed changes</button>`
+          : `<button class="history-button" type="button" data-word-run-retry="${number}" ${documentationState.busy ? "disabled" : ""}>${error ? "Retry batch" : "Analyze batch"}</button>`
+      }
+    </article>`,
+      )
+      .join("")}`;
+}
+
+async function executeWordBatches(batches) {
+  wordRunActive = true;
+  wordRunPaused = false;
+  renderWordRun();
+  for (const batch of batches) {
+    $("#word-preview-feedback").textContent =
+      `Analyzing batch ${batch.number} of ${wordRun.batches.length}…`;
+    try {
+      const { planId } = await draftRequest(
+        `${wordWorkPath}/runs/${wordRun.id}/${batch.number}`,
+        "POST",
+        {},
+      );
+      batch.planId = planId;
+      batch.error = null;
+    } catch (error) {
+      batch.error = error.message;
+    }
+    renderWordRun();
+    if (wordRunPaused) break;
+  }
+  wordRunActive = false;
+  $("#word-preview-feedback").textContent = wordRunPaused
+    ? "Batch analysis paused. Continue when ready."
+    : "Review the prepared batches.";
+}
+
+function wordPlanOption(value, label, selected) {
+  return `<option value="${escapeHtml(value)}"${value === selected ? " selected" : ""}>${escapeHtml(label)}</option>`;
+}
+
+function wordPlanEvidence(operation) {
+  return [
+    ...(operation.evidence || []).map(
+      ({ field, quote }) =>
+        `<p class="panel-hint">${escapeHtml(field)} · ${escapeHtml(quote)}</p>`,
+    ),
+    ...(operation.references || []).map(
+      ({
+        title,
+        url,
+        version,
+        kind,
+        productScope,
+        productionEvidence,
+        verifiedOn,
+        learningScope,
+        learningCategory,
+        text,
+      }) =>
+        `<details class="overview-disclosure"><summary>${escapeHtml(title)}${version ? ` · ${escapeHtml(version)}` : ""}</summary>
+        <p class="panel-hint">${[kind, learningScope, learningCategory, productScope, productionEvidence, verifiedOn].filter(Boolean).map(escapeHtml).join(" · ")}</p>
+        ${text ? `<p>${escapeHtml(text)}</p>` : ""}
+        ${
+          safeReferenceUrl(url)
+            ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open source</a>`
+            : ""
+        }</details>`,
+    ),
+  ].join("");
+}
+
+function addWordPlanOperation(operation = {}) {
+  const { sections, issueKeys } = currentWordPlan;
+  const article = document.createElement("article");
+  article.className = "context-entry";
+  article.dataset.wordPlanEdit = operation.id || "";
+  const field = (name) => escapeHtml(operation[name] || "");
+  article.innerHTML = `
+    <label><input type="checkbox" data-use-word-operation checked> Include in Word review</label>
+    <label>Jira<select class="text-input" data-word-op-key>${issueKeys
+      .map((key) => wordPlanOption(key, key, operation.issueKey))
+      .join("")}</select></label>
+    <label>Operation<select class="text-input" data-word-op-type>${Object.entries(
+      wordOperations,
+    )
+      .map(([value, title]) =>
+        wordPlanOption(value, title, operation.operation),
+      )
+      .join("")}</select></label>
+    <label>Section<select class="text-input" data-word-op-section>${sections
+      .map((section) =>
+        wordPlanOption(
+          section.id,
+          `${section.level ? `H${section.level} · ` : ""}${section.title}`,
+          operation.sectionId,
+        ),
+      )
+      .join("")}</select></label>
+    <label data-word-op-target>Existing paragraph<select class="text-input" data-word-op-block></select></label>
+    <p class="panel-hint" data-word-op-existing></p>
+    <label>Proposed content<textarea class="text-input" maxlength="4000" data-word-op-text rows="3">${field("text")}</textarea></label>
+    <label>Rationale<input class="text-input" maxlength="1000" data-word-op-reason value="${field("reason")}"></label>
+    <label>Uncertainty<input class="text-input" maxlength="1000" data-word-op-uncertainty value="${field("uncertainty")}"></label>
+    <div data-word-op-evidence>${wordPlanEvidence(operation)}</div>
+  `;
+  const target = article.querySelector("[data-word-op-block]");
+  const type = article.querySelector("[data-word-op-type]");
+  const section = article.querySelector("[data-word-op-section]");
+  const existing = article.querySelector("[data-word-op-existing]");
+  const jira = article.querySelector("[data-word-op-key]");
+  jira.addEventListener("change", () => {
+    article.querySelector("[data-word-op-evidence]").hidden =
+      jira.value !== operation.issueKey;
+  });
+  function showExisting() {
+    const chosen = sections.find((item) => item.id === section.value);
+    existing.textContent =
+      type.value === "replace"
+        ? chosen.paragraphs.find((item) => String(item.index) === target.value)
+            ?.text || ""
+        : "";
+  }
+  function updateTarget(blockIndex) {
+    const chosen = sections.find((item) => item.id === section.value);
+    article.querySelector("[data-word-op-target]").hidden =
+      type.value !== "replace";
+    target.innerHTML = chosen.paragraphs
+      .map(({ index, text }) =>
+        wordPlanOption(String(index), text.slice(0, 160), String(blockIndex)),
+      )
+      .join("");
+    showExisting();
+  }
+  section.addEventListener("change", () => updateTarget(-1));
+  type.addEventListener("change", () => updateTarget(-1));
+  target.addEventListener("change", showExisting);
+  updateTarget(operation.blockIndex);
+  wordWorkResult.querySelector("[data-word-plan-edits]").append(article);
+}
+
+function wordAssessment(plan) {
+  const report = plan.assessment;
+  if (!report) return "";
+  if (report.kind === "release") {
+    const release = report.release;
+    return `<section>
+      <h4>${escapeHtml(report.project)} · ${escapeHtml(release.name)}</h4>
+      <p>${report.members.length} visible tickets analyzed · ${plan.issueKeys.length} selected for Word proposals or manual changes.</p>
+      <p class="panel-hint">Jira version: ${release.jiraReleased ? "Released" : "Unreleased"}${release.archived ? " · Archived" : ""}${release.releaseDate ? ` · ${escapeHtml(release.releaseDate)}` : ""}. Verify production separately.</p>
+      ${report.truncated ? `<p class="panel-hint">This assessment covers the first ${report.windowSize || 100} visible tickets and any selected batch tickets beyond that window.</p>` : ""}
+      ${
+        report.sharedSections.length
+          ? `<details class="overview-disclosure"><summary>Guide sections matched to multiple Jira tickets</summary>
+        ${report.sharedSections.map(({ title, issueKeys }) => `<p>${escapeHtml(title)} · ${escapeHtml(issueKeys.join(", "))}</p>`).join("")}
+      </details>`
+          : ""
+      }
+      <details class="overview-disclosure" open><summary>Release ticket assessment</summary>
+        ${report.members
+          .map(
+            (
+              item,
+            ) => `<article class="context-entry"><strong>${escapeHtml(item.key)} · ${escapeHtml(item.summary)}</strong>
+          <p class="panel-hint">${escapeHtml(item.workflowStatus)} · ${item.selected ? "Selected for Word" : "Impact assessment only"}${item.sourceLimited ? " · Jira text clipped" : ""}</p>
+          <p>${item.matchingSections.length ? `Possible guide sections: ${escapeHtml(item.matchingSections.map(({ title }) => title).join("; "))}` : "No matching guide section was found."}</p>
+        </article>`,
+          )
+          .join("")}
+      </details>
+    </section>`;
+  }
+  return `<section>
+    <h4>Guide audit</h4>
+    <p>${report.sectionsExamined} sections · ${report.textBlocksExamined} text blocks · ${report.requirementsChecked} requirements from ${report.issuesChecked} Jira ticket(s).</p>
+    <p class="panel-hint">These findings use structure and text matches. Verify their functional meaning before editing.</p>
+    <p>${
+      Object.entries(report.findingCounts)
+        .map(([kind, count]) => `${escapeHtml(kind)} (${count})`)
+        .join(" · ") || "No findings in the checked scope."
+    }</p>
+    ${report.findingCount > report.findings.length ? `<p class="panel-hint">Showing ${report.findings.length} of ${report.findingCount} findings.</p>` : ""}
+    ${report.findings
+      .map(
+        (item, index) => `<article class="context-entry">
+      <strong>${escapeHtml(item.kind)} · ${escapeHtml(item.sectionTitle)}</strong>
+      <p>${escapeHtml(item.note)}</p>
+      ${item.excerpt ? `<p>${escapeHtml(item.excerpt)}</p>` : ""}
+      ${item.evidence ? `<p class="panel-hint">${escapeHtml(item.issueKey)} · ${escapeHtml(item.evidence)}</p>` : ""}
+      ${!plan.review && item.issueKey ? `<button type="button" class="history-button" data-word-audit-finding="${index}">Prepare manual change</button>` : ""}
+    </article>`,
+      )
+      .join("")}
+  </section>`;
+}
+
+function renderWordWorkPlan(plan) {
+  currentWordPlan = plan;
+  $("#word-preview-feedback").textContent = plan.review
+    ? "Word review copy saved."
+    : plan.assessment
+      ? "Assessment ready for review."
+      : "Review the proposed changes.";
+  wordWorkResult.innerHTML = `<h3>${escapeHtml(plan.filename)}</h3>
+    <p>${escapeHtml(plan.issueKeys.join(", "))}</p>
+    ${plan.warnings.map((warning) => `<p class="panel-hint">${escapeHtml(warning)}</p>`).join("")}
+    ${wordAssessment(plan)}
+    ${
+      plan.review
+        ? wordReviewLink(plan.review)
+        : `
+      ${plan.operations
+        .filter((op) => !wordOperations[op.operation])
+        .map(
+          (op) =>
+            `<article class="context-entry"><strong>${op.operation === "manual" ? "Review in Word" : "No change proposed"} · ${escapeHtml(op.sectionTitle)} · ${escapeHtml(op.issueKey)}</strong><p>${escapeHtml(op.reason)}</p><p>${escapeHtml(op.text)}</p><p>${escapeHtml(op.uncertainty)}</p>
+          ${wordPlanEvidence(op)}
+        </article>`,
+        )
+        .join("")}
+      <div data-word-plan-edits></div>
+      <div class="dialog-actions">
+        <button type="button" class="history-button" data-word-plan-add>Add manual change</button>
+        <button type="button" class="history-button" data-word-plan-manual-copy>Create copy for manual Word edits</button>
+        <button type="button" class="save-button" data-word-plan-render>Create Word review copy</button>
+      </div>`
+    }`;
+  if (!plan.review) {
+    plan.operations
+      .filter((op) => wordOperations[op.operation])
+      .forEach(addWordPlanOperation);
+  }
+}
+
+$("#ticket-update-user-guide").addEventListener("click", () => {
+  if (sideEditor.key)
+    void openWordWork([{ key: sideEditor.key }], sideEditor.key);
+});
+async function refreshDocumentationHistory() {
+  const list = $("#documentation-version-history-list");
+  list.textContent = "Loading history…";
+  try {
+    list.innerHTML = wordHistoryCards((await draftRequest(wordWorkPath)).plans);
+  } catch (error) {
+    list.textContent = error.message;
+  }
+}
+$("#documentation-word-history").addEventListener("toggle", ({ target }) => {
+  if (target.open) void refreshDocumentationHistory();
+});
+$("#documentation-resume-run").addEventListener("click", async () => {
+  await openWordWork([]);
+  $("#word-preview-title").textContent = "Update User Guide";
+  $("#word-work-history").open = false;
+  void runWordWork("Loading batches…", async () => {
+    wordRun = await draftRequest(
+      `${wordWorkPath}/runs/${sessionStorage.getItem(wordRunStorageKey)}`,
+    );
+    $("#word-preview-feedback").textContent = "";
+    renderWordRun();
+  });
+});
+$("#documentation-audit").addEventListener(
+  "click",
+  () => void openWordWork([], "", "audit"),
+);
+$("#word-audit-issues").addEventListener("input", updateWordWorkSource);
+$("#word-work-manual").addEventListener(
+  "click",
+  () => void analyzeWordWork(true),
+);
+$("#word-batch-progress").addEventListener("click", (event) => {
+  if (event.target.closest("[data-word-run-pause]")) {
+    wordRunPaused = true;
+    renderWordRun();
+    return;
+  }
+  const control = event.target.closest(
+    "[data-word-run-retry], [data-word-run-continue]",
+  );
+  if (!control) return;
+  const batches = wordRun.batches.filter(
+    ({ planId, number }) =>
+      !planId &&
+      (!control.dataset.wordRunRetry ||
+        String(number) === control.dataset.wordRunRetry),
+  );
+  void runWordWork("Preparing batches…", () => executeWordBatches(batches));
+});
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-open-word-plan]");
+  if (!button || documentationState.busy) return;
+  if (!$("#word-preview-dialog").open) await openWordWork([]);
+  void runWordWork("Loading plan…", async () => {
+    const { plan } = await draftRequest(
+      `${wordWorkPath}/${encodeURIComponent(button.dataset.openWordPlan)}`,
+    );
+    renderWordWorkPlan(plan);
+  });
+});
+wordWorkResult.addEventListener("click", (event) => {
+  const findingButton = event.target.closest("[data-word-audit-finding]");
+  if (findingButton) {
+    const finding =
+      currentWordPlan.assessment.findings[
+        Number(findingButton.dataset.wordAuditFinding)
+      ];
+    const section = currentWordPlan.sections.find(
+      ({ id }) => id === finding.sectionId,
+    );
+    const canReplace = section.paragraphs.some(
+      ({ index }) => index === finding.blockIndex,
+    );
+    addWordPlanOperation({
+      issueKey: finding.issueKey,
+      sectionId: finding.sectionId,
+      operation: canReplace ? "replace" : "insert",
+      blockIndex: finding.blockIndex,
+      uncertainty: finding.note,
+    });
+  }
+  if (event.target.closest("[data-word-plan-add]")) addWordPlanOperation();
+  const button = event.target.closest(
+    "[data-word-plan-render], [data-word-plan-manual-copy]",
+  );
+  if (!button || documentationState.busy || !currentWordPlan) return;
+  const manualReview = button.matches("[data-word-plan-manual-copy]");
+  const operations = manualReview
+    ? []
+    : [...wordWorkResult.querySelectorAll("[data-word-plan-edit]")]
+        .filter(
+          (card) => card.querySelector("[data-use-word-operation]").checked,
+        )
+        .map((card) => {
+          const value = (name) =>
+            card.querySelector(`[data-word-op-${name}]`).value;
+          return {
+            id: card.dataset.wordPlanEdit || null,
+            issueKey: value("key"),
+            operation: value("type"),
+            sectionId: value("section"),
+            blockIndex: Number(value("block") || "-1"),
+            text: value("text"),
+            reason: value("reason"),
+            uncertainty: value("uncertainty"),
+          };
+        });
+  button.disabled = true;
+  void runWordWork("Creating the Word copy…", async () => {
+    const { plan } = await draftRequest(
+      `${wordWorkPath}/${encodeURIComponent(currentWordPlan.id)}`,
+      "POST",
+      { operations, manualReview },
+    );
+    renderWordWorkPlan(plan);
+  }).finally(() => {
+    button.disabled = false;
+  });
+});
+
 async function loadWordLearning(details, version) {
   const endpoint = details.dataset.learning;
   const status = details.querySelector("[data-learning-status]");
@@ -251,6 +871,7 @@ async function loadWordLearning(details, version) {
     );
     if (!details.isConnected || details.dataset.request !== sequence) return;
     area.innerHTML = renderWordLearning(data);
+    learningComparisons.set(details, data.approval?.comparison.structure || {});
     details.dataset.loaded = "true";
     status.textContent = "";
   } catch (error) {
@@ -258,8 +879,48 @@ async function loadWordLearning(details, version) {
       status.textContent = error.message;
   }
 }
+const learningComparisons = new WeakMap();
+const comparisonPageSize = 30;
+
+function structuralRows(changes) {
+  return changes
+    .map(
+      (item) => `<article class="context-entry">
+    <small>${escapeHtml(item.changes.join(" · "))}${item.outcome ? ` · ${escapeHtml(item.outcome)}` : ""}</small>
+    ${item.before ? `<p><del>${escapeHtml(item.before.text)}</del><small> · ${escapeHtml(item.before.section)}</small></p>` : ""}
+    ${item.after ? `<p><ins>${escapeHtml(item.after.text)}</ins><small> · ${escapeHtml(item.after.section)}</small></p>` : ""}
+  </article>`,
+    )
+    .join("");
+}
+
+function learningScopeFields(scopes, item = {}) {
+  const mode = item.scope || "jira";
+  const labeled = ["product", "area", "document_type"].includes(mode);
+  return `
+    <label>Scope<select name="scope" class="text-input">${Object.entries(scopes)
+      .map(([code, label]) => wordPlanOption(code, label, mode))
+      .join("")}</select></label>
+    <label data-learning-scope-label ${labeled ? "" : "hidden"}>Exact scope label
+      <input class="text-input" name="scopeValue" maxlength="100" value="${labeled ? escapeHtml(item.scopeValue || "") : ""}" ${labeled ? "required" : ""}>
+    </label>`;
+}
+
+function learningFormFields(categories, scopes, item = {}) {
+  return `
+    <label>Category<select class="text-input" name="category">${Object.entries(
+      categories,
+    )
+      .map(([key, caption]) =>
+        wordPlanOption(key, caption, item.category || "example"),
+      )
+      .join("")}</select></label>
+    ${learningScopeFields(scopes, item)}
+    <label>Guidance<textarea class="text-input" name="guidance" maxlength="1200" rows="2" required>${escapeHtml(item.guidance || "")}</textarea></label>`;
+}
+
 function renderWordLearning(data) {
-  const { approval, latestVersion, categories, versions } = data;
+  const { approval, latestVersion, categories, versions, scopes } = data;
   const isCurrent = !approval || approval.version === latestVersion;
   const pairs = {
     originalToProposal: "Original → proposal",
@@ -271,7 +932,10 @@ function renderWordLearning(data) {
       ["validated", "Validate"],
       ["rejected", "Reject"],
     ],
-    validated: [["revoked", "Revoke"]],
+    validated: [
+      ["revoked", "Revoke"],
+      ["superseded", "Supersede"],
+    ],
     rejected: [["validated", "Validate"]],
     revoked: [["validated", "Validate"]],
   };
@@ -302,9 +966,17 @@ function renderWordLearning(data) {
       approval
         ? `<p><a href="${escapeHtml(approval.downloadUrl)}" download>Download approved document (V3)</a></p>
     <p>Proposal outcome based on main document text · <strong>${escapeHtml(approval.comparison.outcome)}</strong></p>
-    <p class="panel-hint">${escapeHtml(approval.comparison.scope)}</p>
+    <p class="panel-hint">${approval.comparison.structure ? "Structural comparison covers the main document and table paragraphs, including direct formatting. Ambiguous moves are marked uncertain." : escapeHtml(approval.comparison.scope)}</p>
     ${Object.entries(pairs)
       .map(([key, label]) => {
+        const structure = approval.comparison.structure?.[key];
+        if (structure) {
+          return `<details class="version-comparison" data-structure-comparison="${key}">
+            <summary>${label} · ${structure.count}</summary>
+            <div data-structure-rows>${structuralRows(structure.changes.slice(0, comparisonPageSize))}</div>
+            ${structure.count > comparisonPageSize ? `<button type="button" class="history-button" data-structure-more="${comparisonPageSize}">Show more differences</button>` : ""}
+          </details>`;
+        }
         const pair = approval.comparison[key];
         return `<details class="version-comparison"><summary>${label} · ${pair.count}</summary>
         ${pair.changes
@@ -321,24 +993,54 @@ function renderWordLearning(data) {
       })
       .join("")}
     <h4>Review learning</h4>
-    <p class="panel-hint">Validated guidance can inform future documentation proposals for this Jira.</p>
+    <p class="panel-hint">Validated guidance can inform relevant proposals within its scope.</p>
     ${approval.candidates
       .map(
-        (item) => `<article class="context-entry">
-      <small>${escapeHtml(categories[item.category])} · ${escapeHtml(item.state)} · v${item.version}</small>
+        (item) => `<article class="context-entry" data-learning-item>
+      <small>${escapeHtml(categories[item.category])} · ${escapeHtml(item.state)} · ${escapeHtml(scopes[item.scope])} · v${item.version}</small>
       <p>${escapeHtml(item.guidance).replaceAll("\n", "<br>")}</p>
+      ${item.functionalEvidence ? `<p class="panel-hint">${escapeHtml(item.functionalEvidence.method)} · ${escapeHtml(item.functionalEvidence.issueKey)}${item.functionalEvidence.quote ? ` · ${escapeHtml(item.functionalEvidence.quote)}` : ""}</p>` : ""}
       ${
         isCurrent
-          ? decisions[item.state]
-              .map(
-                ([
-                  state,
-                  label,
-                ]) => `<button type="button" class="history-button"
+          ? `${
+              item.category === "functional" &&
+              (decisions[item.state] || []).some(
+                ([state]) => state === "validated",
+              )
+                ? `<label><input type="checkbox" data-learning-functional-confirmation> I explicitly confirm this functional rule.</label>
+               <label>Or exact Jira evidence from this review<textarea class="text-input" data-learning-evidence maxlength="700" rows="2"></textarea></label>
+               <label>Evidence Jira (optional)<input class="text-input" data-learning-evidence-issue maxlength="80"></label>`
+                : ""
+            }
+          ${(decisions[item.state] || [])
+            .map(
+              ([state, label]) => `<button type="button" class="history-button"
         data-learning-decision="${state}" data-candidate="${escapeHtml(item.id)}" data-version="${item.version}"
         data-approval-version="${approval.version}">${label}</button>`,
+            )
+            .join(" ")}`
+          : ""
+      }
+      ${
+        isCurrent && item.state !== "superseded"
+          ? `<details class="overview-disclosure"><summary>Edit candidate</summary>
+        <form class="panel-form" data-learning-edit="${escapeHtml(item.id)}">
+          <input type="hidden" name="approvalVersion" value="${approval.version}">
+          <input type="hidden" name="version" value="${item.version}">
+          ${learningFormFields(categories, scopes, item)}
+          <button type="submit" class="history-button">Save for validation</button>
+        </form></details>`
+          : ""
+      }
+      ${
+        item.history?.length
+          ? `<details><summary>Decision history</summary>${item.history
+              .map(
+                (event) =>
+                  `<p>v${event.version} · ${escapeHtml(event.state)} · ${escapeHtml(formatNoteTimestamp(event.occurred_at))}</p>
+        ${event.snapshot?.guidance ? `<p class="panel-hint">${escapeHtml(event.snapshot.guidance)}</p>` : ""}`,
               )
-              .join(" ")
+              .join("")}</details>`
           : ""
       }
     </article>`,
@@ -348,15 +1050,7 @@ function renderWordLearning(data) {
       isCurrent
         ? `<form class="panel-form" data-learning-candidate>
       <input type="hidden" name="approvalVersion" value="${approval.version}">
-      <label>Category<select class="text-input" name="category">${Object.entries(
-        categories,
-      )
-        .map(
-          ([key, label]) =>
-            `<option value="${escapeHtml(key)}">${escapeHtml(label)}</option>`,
-        )
-        .join("")}</select></label>
-      <label>Guidance<textarea class="text-input" name="guidance" maxlength="1200" rows="2" required></textarea></label>
+      ${learningFormFields(categories, scopes)}
       <button type="submit" class="history-button">Add learning candidate</button>
     </form>`
         : ""
@@ -364,7 +1058,7 @@ function renderWordLearning(data) {
         : ""
     }`;
 }
-impactReports.addEventListener(
+document.addEventListener(
   "toggle",
   (event) => {
     const details = event.target;
@@ -377,12 +1071,25 @@ impactReports.addEventListener(
   },
   true,
 );
-impactReports.addEventListener("change", (event) => {
+document.addEventListener("change", (event) => {
   if (event.target.matches("[data-learning-version]"))
     void loadWordLearning(
       event.target.closest("[data-learning]"),
       event.target.value,
     );
+  if (
+    event.target.matches(
+      "[data-learning-candidate] select[name=scope], [data-learning-edit] select[name=scope]",
+    )
+  ) {
+    const field = event.target.form.querySelector(
+      "[data-learning-scope-label]",
+    );
+    field.hidden = !["product", "area", "document_type"].includes(
+      event.target.value,
+    );
+    field.querySelector("input").required = !field.hidden;
+  }
 });
 function updateWordLearning(details, button, path, method, payload) {
   sideAction(async () => {
@@ -399,9 +1106,9 @@ function updateWordLearning(details, button, path, method, payload) {
     }
   });
 }
-impactReports.addEventListener("submit", (event) => {
+document.addEventListener("submit", (event) => {
   const form = event.target.closest(
-    "[data-word-approval], [data-learning-candidate]",
+    "[data-word-approval], [data-learning-candidate], [data-learning-edit]",
   );
   if (!form) return;
   event.preventDefault();
@@ -419,21 +1126,43 @@ impactReports.addEventListener("submit", (event) => {
   } else {
     const data = Object.fromEntries(formData);
     data.approvalVersion = Number(data.approvalVersion);
+    const editing = form.matches("[data-learning-edit]");
+    if (editing) data.version = Number(data.version);
     updateWordLearning(
       details,
       form.querySelector("button"),
-      `${endpoint}/candidates`,
-      "POST",
+      `${endpoint}/candidates${editing ? `/${encodeURIComponent(form.dataset.learningEdit)}` : ""}`,
+      editing ? "PATCH" : "POST",
       data,
     );
   }
 });
-impactReports.addEventListener("click", (event) => {
+document.addEventListener("click", (event) => {
+  const more = event.target.closest("[data-structure-more]");
+  if (more) {
+    const section = more.closest("[data-structure-comparison]");
+    const comparisons = learningComparisons.get(
+      more.closest("[data-learning]"),
+    );
+    const changes =
+      comparisons?.[section.dataset.structureComparison]?.changes || [];
+    const offset = Number(more.dataset.structureMore);
+    section
+      .querySelector("[data-structure-rows]")
+      .insertAdjacentHTML(
+        "beforeend",
+        structuralRows(changes.slice(offset, offset + comparisonPageSize)),
+      );
+    more.dataset.structureMore = offset + comparisonPageSize;
+    if (offset + comparisonPageSize >= changes.length) more.remove();
+    return;
+  }
   const button = event.target.closest("[data-learning-decision]");
   if (!button) return;
   const details = button.closest("[data-learning]");
   const { approvalVersion, version, candidate, learningDecision } =
     button.dataset;
+  const card = button.closest("[data-learning-item]");
   updateWordLearning(
     details,
     button,
@@ -443,6 +1172,14 @@ impactReports.addEventListener("click", (event) => {
       state: learningDecision,
       approvalVersion: Number(approvalVersion),
       version: Number(version),
+      functionalConfirmation: Boolean(
+        card.querySelector("[data-learning-functional-confirmation]")?.checked,
+      ),
+      evidenceQuote:
+        card.querySelector("[data-learning-evidence]")?.value || "",
+      evidenceIssue:
+        card.querySelector("[data-learning-evidence-issue]")?.value.trim() ||
+        "",
     },
   );
 });

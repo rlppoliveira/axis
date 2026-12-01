@@ -86,6 +86,8 @@ def initialize(db):
 
 
 def register(app, services):
+    from documentation_intelligence import review_accessible
+
     get_db = services["get_db"]
     jira_get = lambda *args: services["jira_api_get"](*args)
 
@@ -132,16 +134,26 @@ def register(app, services):
                     (issue_key,),
                 )
             ]
-            word_review = db.execute(
+            reviews = db.execute(
                 """
-                SELECT COUNT(*) AS total, COALESCE(SUM(EXISTS (
+                SELECT w.id, EXISTS (
                     SELECT 1 FROM guide_approvals a WHERE a.review_id=w.id
-                )), 0) AS approved
+                ) AS approved
                 FROM guide_word_reviews w JOIN guide_impact_reports r ON r.id=w.report_id
-                WHERE r.issue_key=?
+                WHERE r.issue_key=? OR EXISTS (
+                    SELECT 1 FROM guide_review_tickets t JOIN guide_impact_reports related ON related.id=t.report_id
+                    WHERE t.review_id=w.id AND related.issue_key=?
+                )
             """,
-                (issue_key,),
-            ).fetchone()
+                (issue_key, issue_key),
+            ).fetchall()
+            visible = [
+                item for item in reviews if review_accessible(db, services, item["id"])
+            ]
+            word_review = {
+                "total": len(visible),
+                "approved": sum(item["approved"] for item in visible),
+            }
         finally:
             db.close()
         warnings = []

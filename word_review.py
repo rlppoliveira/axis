@@ -13,9 +13,7 @@ from lxml import etree
 OPERATIONS = {"insert", "replace", "heading", "subheading"}
 
 
-def create_review(
-    document, raw, sections, section_id, operation, block_index, text, comment, svc
-):
+def require_editable(document, raw):
     with ZipFile(BytesIO(raw)) as archive:
         if any(
             name.lower().startswith("_xmlsignatures/")
@@ -33,15 +31,134 @@ def create_review(
         "on",
     }:
         raise ValueError("This document is protected against editing.")
-    section = next((item for item in sections if item["id"] == section_id), None)
-    if section is None:
-        raise ValueError("The selected section is no longer available.")
-    body = document.element.body
-    blocks = list(body)
+
+
+def has_external_resources(raw):
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    with ZipFile(BytesIO(raw)) as archive:
+        for name in archive.namelist():
+            if not name.endswith(".rels"):
+                continue
+            relationships = etree.fromstring(archive.read(name), parser)
+            if any(
+                rel.get("TargetMode") == "External"
+                and not rel.get("Type", "").endswith("/hyperlink")
+                for rel in relationships
+            ):
+                return True
+    return False
+
+
+def replacement_properties(paragraph):
+    runs = [run._r for run in paragraph.runs]
+    formatting = {
+        etree.tostring(run.rPr, method="c14n") if run.rPr is not None else b""
+        for run in runs
+    }
+    if len(formatting) != 1:
+        raise ValueError(
+            "This paragraph uses mixed formatting. Edit it directly in Word."
+        )
+    return deepcopy(runs[0].rPr)
+
+
+def mark_replacement(paragraph, deletion):
+    runs = [run._r for run in paragraph.runs]
+    paragraph._p.append(deletion)
+    for run in runs:
+        for node in run.iter(qn("w:t")):
+            node.tag = qn("w:delText")
+        deletion.append(run)
+
+
+def mark_insertion(
+    document, paragraph, text, comment, revision, *, new, properties=None
+):
+    if new:
+        marker = paragraph._p
+        previous, following = marker.getprevious(), marker.getnext()
+        # The final paragraph mark in Word cannot be deleted. At the end of
+        # the body, track the new break on the preceding paragraph instead.
+        if (
+            (following is None or following.tag == qn("w:sectPr"))
+            and previous is not None
+            and previous.tag == qn("w:p")
+        ):
+            marker = previous
+            old_properties = previous.pPr
+            new_properties = paragraph._p.get_or_add_pPr()
+            before = (
+                deepcopy(old_properties)
+                if old_properties is not None
+                else OxmlElement("w:pPr")
+            )
+            for tag in ("w:sectPr", "w:pPrChange"):
+                child = before.find(qn(tag))
+                if child is not None:
+                    before.remove(child)
+            if etree.tostring(
+                new_properties, method="c14n", exclusive=True
+            ) != etree.tostring(before, method="c14n", exclusive=True):
+                raise ValueError(
+                    "Make this insertion directly in Word. Rejecting it in a review copy "
+                    "could change the style of the preceding paragraph."
+                )
+        properties_element = marker.get_or_add_pPr()
+        mark = properties_element.find(qn("w:rPr"))
+        if mark is None:
+            mark = properties_element.insert_element_before(
+                OxmlElement("w:rPr"), "w:sectPr", "w:pPrChange"
+            )
+        mark.append(revision("w:ins", 0))
+    run = paragraph.add_run(text)
+    if properties is not None:
+        run._r.insert(0, properties)
+    document.add_comment(run, text=comment, author="AXIS", initials="AX")
+    insertion = revision("w:ins", 1)
+    run._r.addprevious(insertion)
+    insertion.append(run._r)
+
+
+def revision_factory(document, svc):
     revision_id, _, revision_date = svc["word_revision_metadata"](document)
 
     def revision(tag, offset):
         return svc["word_revision"](tag, revision_id + offset, "AXIS", revision_date)
+
+    return revision
+
+
+def enable_tracking(document, svc):
+    svc["enable_word_track_changes"](document)
+    document.settings.element.find(qn("w:trackRevisions")).attrib.pop(qn("w:val"), None)
+
+
+def create_review(
+    document, raw, sections, section_id, operation, block_index, text, comment, svc
+):
+    require_editable(document, raw)
+    apply_review(
+        document,
+        sections,
+        list(document.element.body),
+        section_id,
+        operation,
+        block_index,
+        text,
+        comment,
+        svc,
+    )
+    return save_package(document, raw)
+
+
+def apply_review(
+    document, sections, blocks, section_id, operation, block_index, text, comment, svc
+):
+    section = next((item for item in sections if item["id"] == section_id), None)
+    if section is None:
+        raise ValueError("The selected section is no longer available.")
+    body = document.element.body
+    revision = revision_factory(document, svc)
 
     if operation == "replace":
         target = next(
@@ -60,22 +177,8 @@ def create_review(
             )
         if paragraph.text == text:
             raise ValueError("Enter different text for the replacement.")
-        old_runs = [run._r for run in paragraph.runs]
-        formatting = {
-            etree.tostring(run.rPr, method="c14n") if run.rPr is not None else b""
-            for run in old_runs
-        }
-        if len(formatting) != 1:
-            raise ValueError(
-                "This paragraph uses mixed formatting. Edit it directly in Word."
-            )
-        run_properties = deepcopy(old_runs[0].rPr)
-        deletion = revision("w:del", 0)
-        paragraph._p.append(deletion)
-        for run in old_runs:
-            for node in run.iter(qn("w:t")):
-                node.tag = qn("w:delText")
-            deletion.append(run)
+        run_properties = replacement_properties(paragraph)
+        mark_replacement(paragraph, revision("w:del", 0))
     else:
         level = section["level"]
         selected_position = sections.index(section)
@@ -116,23 +219,50 @@ def create_review(
         paragraph = document.add_paragraph(style=style)
         if anchor is not None:
             anchor.addprevious(paragraph._p)
-        # Track the paragraph mark as well as its text. Rejecting an insertion
-        # in Word should remove the paragraph itself instead of leaving a blank line.
-        mark = OxmlElement("w:rPr")
-        mark.append(revision("w:ins", 0))
-        paragraph._p.get_or_add_pPr().append(mark)
         run_properties = None
 
-    run = paragraph.add_run(text)
-    if run_properties is not None:
-        run._r.insert(0, run_properties)
-    document.add_comment(run, text=comment, author="AXIS", initials="AX")
-    insertion = revision("w:ins", 1)
-    run._r.addprevious(insertion)
-    insertion.append(run._r)
-    svc["enable_word_track_changes"](document)
-    settings.find(qn("w:trackRevisions")).attrib.pop(qn("w:val"), None)
-    return save_package(document, raw)
+    mark_insertion(
+        document,
+        paragraph,
+        text,
+        comment,
+        revision,
+        new=operation != "replace",
+        properties=run_properties,
+    )
+    enable_tracking(document, svc)
+
+
+def apply_batch_change(document, plan, issue_key, svc):
+    revision = revision_factory(document, svc)
+    paragraph = plan["target"]
+    new = paragraph is None
+    properties = None
+    if new:
+        paragraph = document.add_paragraph()
+        reference = plan["reference"]
+        if reference._p.pPr is not None:
+            copied = deepcopy(reference._p.pPr)
+            for tag in ("w:sectPr", "w:pPrChange"):
+                child = copied.find(qn(tag))
+                if child is not None:
+                    copied.remove(child)
+            paragraph._p.append(copied)
+        anchor = plan["after"] if plan["after"] is not None else plan["heading"]
+        anchor._p.addnext(paragraph._p)
+    else:
+        properties = replacement_properties(paragraph)
+        mark_replacement(paragraph, revision("w:del", 0))
+    mark_insertion(
+        document,
+        paragraph,
+        plan["body"],
+        f"Source Jira: {issue_key}",
+        revision,
+        new=new,
+        properties=properties,
+    )
+    enable_tracking(document, svc)
 
 
 def save_package(document, raw):

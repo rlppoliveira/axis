@@ -17,9 +17,10 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
         JIRA_DEMO_DB_PATH=str(root / "jira.db"),
         DOCUMENTATION_DRAFTS_PATH=str(root / "drafts"),
         FRONTEND_DIST=str(root / "no-build"),
+        AXIS_DOCUMENTATION_BATCH_LIMIT="1",
     )
     import app
-    from ai_router import Router
+    from ai_router import OLLAMA_CHAT, Router
     from werkzeug.serving import make_server
     from unittest.mock import patch
     from docx import Document
@@ -37,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
         return send_file(buffer, download_name="guide.docx")
 
     def local_model_fixture(url, **kwargs):
-        assert url == app.LOCAL_OLLAMA_CHAT_URL
+        assert url == OLLAMA_CHAT
         payload = kwargs["json"]
         assert isinstance(payload.get("format"), dict)
         context = json.loads(payload["messages"][1]["content"].split("\n\n", 1)[-1])
@@ -67,12 +68,20 @@ with tempfile.TemporaryDirectory(prefix="tracker-frontend-") as directory:
         ).encode()
         return response
 
+    jira_get = app.jira_api_get
+
+    def paged_workspace_jira(path, params=None):
+        if path == "search/jql" and "duedate" in (params or {}).get("fields", ""):
+            return jira_get(path, {**params, "maxResults": 2})
+        return jira_get(path, params)
+
     with (
         patch(
             "requests.sessions.Session.request",
             side_effect=AssertionError("External network disabled"),
         ),
         patch.object(app.requests, "post", side_effect=local_model_fixture),
+        patch.object(app, "jira_api_get", side_effect=paged_workspace_jira),
         patch.object(Router, "installed", return_value={"qwen3:4b": "fixture"}),
     ):
         server = make_server("127.0.0.1", 0, app.app)

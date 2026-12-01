@@ -54,6 +54,12 @@ def initialize(db):
             UNIQUE(report_id, request_hash),
             FOREIGN KEY(report_id) REFERENCES guide_impact_reports(id)
         );
+        CREATE TABLE IF NOT EXISTS guide_review_tickets (
+            review_id TEXT NOT NULL, report_id INTEGER NOT NULL,
+            PRIMARY KEY(review_id, report_id),
+            FOREIGN KEY(review_id) REFERENCES guide_word_reviews(id),
+            FOREIGN KEY(report_id) REFERENCES guide_impact_reports(id)
+        );
     """)
 
 
@@ -67,6 +73,93 @@ def source_fingerprint(source):
     return fingerprint(
         {key: value for key, value in source.items() if key != "updated"}
     )
+
+
+def review_access_keys(db, review_id, *, include_anchor=False):
+    return {
+        row[0]
+        for row in db.execute(
+            """WITH RECURSIVE lineage(id) AS (
+               VALUES (?) UNION
+               SELECT p.base_review_id FROM guide_update_plans p JOIN lineage l ON l.id=p.review_id
+               WHERE p.base_review_id IS NOT NULL
+           )
+           SELECT DISTINCT r.issue_key FROM guide_review_tickets t
+           JOIN guide_impact_reports r ON r.id=t.report_id JOIN lineage l ON l.id=t.review_id
+           UNION
+           SELECT DISTINCT r.issue_key FROM lineage l JOIN guide_word_reviews w ON w.id=l.id
+           JOIN guide_impact_reports r ON r.id=w.report_id
+           WHERE l.id != ? OR ?
+           UNION
+           SELECT DISTINCT access.value FROM lineage l
+           JOIN guide_update_plans p ON p.review_id=l.id
+           JOIN guide_plan_knowledge k ON k.plan_id=p.id
+           CROSS JOIN json_each(k.access_keys) access""",
+            (review_id, review_id, include_anchor),
+        )
+    }
+
+
+def review_accessible(db, svc, review_id, *, include_anchor=False):
+    try:
+        for key in review_access_keys(db, review_id, include_anchor=include_anchor):
+            svc["jira_api_get"](f"issue/{quote(key)}", {"fields": "project"})
+    except RuntimeError:
+        return False
+    return True
+
+
+def inspect_structure(db, content_hash, raw, is_replaceable, *, document=None):
+    row = db.execute(
+        "SELECT structure FROM guide_snapshots WHERE content_hash=?", (content_hash,)
+    ).fetchone()
+    if row:
+        return json.loads(row["structure"])
+    structure = structure_of(
+        document if document is not None else open_guide(raw), is_replaceable
+    )
+    if len(json.dumps(structure, ensure_ascii=False)) > MAX_STRUCTURE_CHARS:
+        raise ValueError("The extracted document exceeds the inspection budget.")
+    return structure
+
+
+def store_impact(db, structure, content_hash, filename, source, tokenize):
+    selector = (
+        source["issueKey"],
+        content_hash,
+        source_fingerprint(source),
+        ANALYSIS_VERSION,
+    )
+    query = """SELECT * FROM guide_impact_reports
+               WHERE issue_key=? AND content_hash=? AND source_hash=? AND analysis_version=?"""
+    existing = db.execute(query, selector).fetchone()
+    if existing:
+        return existing, True
+    result = assess(structure, source["evidence"], tokenize)
+    result["source"] = {
+        key: value for key, value in source.items() if key != "evidence"
+    }
+    result["sectionCount"] = sum(
+        bool(section["level"]) for section in structure["sections"]
+    )
+    result["coverage"] = "Main document body and available Jira requirement fields."
+    db.execute(
+        "INSERT OR IGNORE INTO guide_snapshots VALUES (?,?)",
+        (content_hash, json.dumps(structure, ensure_ascii=False)),
+    )
+    saved = db.execute(
+        """INSERT INTO guide_impact_reports
+           (issue_key,content_hash,source_hash,analysis_version,filename,report,created_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(issue_key,content_hash,source_hash,analysis_version) DO NOTHING""",
+        (
+            *selector,
+            filename,
+            json.dumps(result, ensure_ascii=False),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    return db.execute(query, selector).fetchone(), saved.rowcount == 0
 
 
 def open_guide(raw):
@@ -329,13 +422,18 @@ def assess(structure, evidence, tokenize):
     }
 
 
-def jira_source(svc, issue_key):
+def jira_evidence_fields():
     acceptance = os.getenv("JIRA_ACCEPTANCE_CRITERIA_FIELD", "").strip()
     if not re.fullmatch(r"customfield_\d+", acceptance):
         acceptance = ""
     names = {"summary": "Summary", "description": "Description"}
     if acceptance:
         names[acceptance] = "Acceptance criteria"
+    return names
+
+
+def jira_source(svc, issue_key):
+    names = jira_evidence_fields()
     fields = svc["jira_api_get"](
         f"issue/{quote(issue_key)}",
         {
@@ -343,6 +441,11 @@ def jira_source(svc, issue_key):
             "updateHistory": "false",
         },
     )["fields"]
+    return source_from_fields(svc, issue_key, fields)
+
+
+def source_from_fields(svc, issue_key, fields):
+    names = jira_evidence_fields()
     text = svc["jira_description_text"]
     evidence = []
     limited_fields = []
@@ -373,7 +476,11 @@ def jira_source(svc, issue_key):
         "releases": [
             item["name"] for item in fields.get("fixVersions") or [] if item.get("name")
         ],
-        "acceptanceCriteriaAvailable": bool(acceptance and fields.get(acceptance)),
+        "acceptanceCriteriaAvailable": any(
+            fields.get(field)
+            for field in names
+            if field not in {"summary", "description"}
+        ),
         "limitedFields": limited_fields,
         "evidence": evidence,
     }
@@ -463,69 +570,28 @@ def register(app, svc):
         filename = secure_filename(upload.filename)[-200:] or "guide.docx"
         db = svc["get_db"]()
         try:
-            snapshot = db.execute(
-                "SELECT structure FROM guide_snapshots WHERE content_hash=?",
-                (content_hash,),
-            ).fetchone()
             try:
-                if snapshot:
-                    structure_json = snapshot["structure"]
-                    structure = json.loads(structure_json)
-                else:
-                    structure = structure_of(
-                        open_guide(raw), svc["word_paragraph_is_replaceable"]
-                    )
-                    structure_json = json.dumps(structure, ensure_ascii=False)
-                    if len(structure_json) > MAX_STRUCTURE_CHARS:
-                        raise ValueError(
-                            "The extracted document exceeds the inspection budget."
-                        )
+                structure = inspect_structure(
+                    db, content_hash, raw, svc["word_paragraph_is_replaceable"]
+                )
             except ValueError as error:
                 return jsonify({"error": str(error)}), 400
             try:
                 source = jira_source(svc, issue_key)
             except RuntimeError:
                 return jsonify({"error": "Jira evidence could not be retrieved."}), 503
-            source_hash = source_fingerprint(source)
-            selector = (issue_key, content_hash, source_hash, ANALYSIS_VERSION)
-            sql = """SELECT * FROM guide_impact_reports
-                     WHERE issue_key=? AND content_hash=? AND source_hash=? AND analysis_version=?"""
-            existing = db.execute(sql, selector).fetchone()
-            if existing:
-                return jsonify({"report": serialize(existing), "reused": True})
-            result = assess(
-                structure, source["evidence"], svc["documentation_text_tokens"]
-            )
-            result["source"] = {
-                key: value for key, value in source.items() if key != "evidence"
-            }
-            result["sectionCount"] = sum(
-                bool(section["level"]) for section in structure["sections"]
-            )
-            result["coverage"] = (
-                "One uploaded Word document and one Jira. Main document body and available Jira requirement fields."
-            )
             with db:
-                db.execute(
-                    "INSERT OR IGNORE INTO guide_snapshots VALUES (?,?)",
-                    (content_hash, structure_json),
+                report, reused = store_impact(
+                    db,
+                    structure,
+                    content_hash,
+                    filename,
+                    source,
+                    svc["documentation_text_tokens"],
                 )
-                insert = db.execute(
-                    """INSERT INTO guide_impact_reports
-                       (issue_key,content_hash,source_hash,analysis_version,filename,report,created_at)
-                       VALUES (?,?,?,?,?,?,?)
-                       ON CONFLICT(issue_key,content_hash,source_hash,analysis_version) DO NOTHING""",
-                    (
-                        *selector,
-                        filename,
-                        json.dumps(result, ensure_ascii=False),
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
-                saved = db.execute(sql, selector).fetchone()
-            return jsonify(
-                {"report": serialize(saved), "reused": insert.rowcount == 0}
-            ), (201 if insert.rowcount else 200)
+            return jsonify({"report": serialize(report), "reused": reused}), (
+                200 if reused else 201
+            )
         finally:
             db.close()
 
@@ -565,9 +631,12 @@ def register(app, svc):
             sections = json.loads(report["structure"])["sections"]
             if request.method == "GET":
                 reviews = db.execute(
-                    """SELECT id,filename,created_at FROM guide_word_reviews
-                       WHERE report_id=? ORDER BY created_at DESC LIMIT 20""",
-                    (report_id,),
+                    """SELECT w.id,w.filename,w.created_at,w.report_id,anchor.issue_key
+                       FROM guide_word_reviews w JOIN guide_impact_reports anchor ON anchor.id=w.report_id
+                       WHERE w.report_id=? OR EXISTS (SELECT 1 FROM guide_review_tickets t
+                           WHERE t.review_id=w.id AND t.report_id=?)
+                       ORDER BY w.created_at DESC LIMIT 20""",
+                    (report_id, report_id),
                 )
                 return jsonify(
                     {
@@ -588,8 +657,9 @@ def register(app, svc):
                             for section in sections
                         ],
                         "reviews": [
-                            review_metadata(issue_key, report_id, row)
+                            review_metadata(row["issue_key"], row["report_id"], row)
                             for row in reviews
+                            if review_accessible(db, svc, row["id"])
                         ],
                     }
                 )
@@ -716,6 +786,8 @@ def register(app, svc):
                    WHERE r.issue_key=? AND r.id=? AND w.id=?""",
                 (issue_key, report_id, review_id),
             ).fetchone()
+            if row and not review_accessible(db, svc, review_id):
+                row = None
         finally:
             db.close()
         if not row:

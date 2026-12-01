@@ -244,8 +244,42 @@ def _related(issue):
     }
 
 
+DEMO_RELEASES = {
+    "ORBIT": [
+        {
+            "id": "10001",
+            "name": "2026.12",
+            "released": False,
+            "releaseDate": "2026-12-15",
+        },
+        {
+            "id": "10002",
+            "name": "2026.11",
+            "released": True,
+            "releaseDate": "2026-11-15",
+        },
+    ]
+}
+DEMO_RELEASE_MEMBERS = {
+    "10001": {"ORBIT-102", "ORBIT-103", "ORBIT-105"},
+    "10002": {"ORBIT-101"},
+}
+
+
+def _versions_for(issue):
+    if "fixVersions" in issue["fields"]:
+        return issue["fields"]["fixVersions"]
+    project = issue["fields"]["project"]["key"]
+    return [
+        version
+        for version in DEMO_RELEASES.get(project, [])
+        if issue["key"] in DEMO_RELEASE_MEMBERS[version["id"]]
+    ]
+
+
 def _detail(state, issue):
     result = deepcopy(issue)
+    result["fields"]["fixVersions"] = deepcopy(_versions_for(issue))
     result.pop("comments", None)
     result.pop("history", None)
     parent = result["fields"].get("parent")
@@ -263,7 +297,7 @@ def _detail(state, issue):
 def _matches(jql):
     query = re.split(r"\s+ORDER\s+BY\s+", jql, flags=re.IGNORECASE)[0]
     pattern = re.compile(
-        r'\s*(currentUser\(\)|"(?:[^"\\]|\\.)*"|>=|=|[(),]|[A-Za-z_][A-Za-z0-9_\[\]]*)'
+        r'\s*(currentUser\(\)|"(?:[^"\\]|\\.)*"|>=|=|[(),]|\d+|[A-Za-z_][A-Za-z0-9_\[\]]*)'
     )
     tokens, offset = [], 0
     while offset < len(query):
@@ -295,6 +329,8 @@ def _matches(jql):
             return VIEWER["accountId"]
         if token.startswith('"'):
             return json.loads(token)
+        if token.isdecimal():
+            return token
         raise RuntimeError("Unsupported demo JQL value.")
 
     def primary():
@@ -311,6 +347,7 @@ def _matches(jql):
             "project",
             "parent",
             "created",
+            "fixVersion",
         }:
             raise RuntimeError("Unsupported demo JQL field.")
         if operator == "IN":
@@ -327,6 +364,10 @@ def _matches(jql):
 
         def evaluate(issue):
             fields = issue["fields"]
+            if field == "fixVersion":
+                return any(
+                    str(version["id"]) in values for version in _versions_for(issue)
+                )
             value = fields.get("customfield_10127" if field == "cf[10127]" else field)
             if isinstance(value, dict):
                 value = (
@@ -412,6 +453,14 @@ def disconnect():
 def jira_api_get(path, params=None):
     params = params or {}
     state = _read()
+    versions = re.fullmatch(r"project/([A-Z][A-Z0-9_]*)/versions", path)
+    if versions:
+        if not any(
+            issue["fields"]["project"]["key"] == versions[1]
+            for issue in state["issues"].values()
+        ):
+            raise RuntimeError("Unknown demo project.")
+        return deepcopy(DEMO_RELEASES.get(versions[1], []))
     edit = re.fullmatch(r"issue/([A-Z][A-Z0-9_]*-\d+)/editmeta", path)
     if edit:
         _issue(state, edit[1])

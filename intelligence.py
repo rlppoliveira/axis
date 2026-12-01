@@ -6,13 +6,20 @@ import json
 import os
 import re
 import secrets
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from urllib.parse import quote
 from flask import request, jsonify
 
-from ai_router import Router, RoutingError, initialize as initialize_router
+from ai_router import (
+    Router,
+    RoutingError,
+    cached_response,
+    initialize as initialize_router,
+    store_response,
+)
 from documentation_learning import CATEGORIES, memory_for_ticket
-from documentation_intelligence import proposal_context
+from documentation_intelligence import proposal_context, review_accessible
+from knowledge import get_issue
 from proposal_quality import (
     REVIEW_INSTRUCTION,
     coverage as word_coverage,
@@ -82,6 +89,23 @@ def digest(value):
     ).hexdigest()
 
 
+def read_settings(get_db):
+    db = get_db()
+    try:
+        row = db.execute("SELECT body FROM intelligence_settings WHERE id=1").fetchone()
+    finally:
+        db.close()
+    defaults = {
+        "enabled": True,
+        "provider": "ollama-local",
+        "model": "auto",
+        "maxContextChars": 24000,
+        "cacheHours": 24,
+        "disabledActions": [],
+    }
+    return {**defaults, **(json.loads(row["body"]) if row else {})}
+
+
 def register(app, svc):
     router = Router(svc["get_db"], svc["requests"], os.environ)
 
@@ -91,22 +115,7 @@ def register(app, svc):
         ]()
 
     def settings():
-        db = svc["get_db"]()
-        try:
-            row = db.execute(
-                "SELECT body FROM intelligence_settings WHERE id=1"
-            ).fetchone()
-        finally:
-            db.close()
-        defaults = {
-            "enabled": True,
-            "provider": "ollama-local",
-            "model": "auto",
-            "maxContextChars": 24000,
-            "cacheHours": 24,
-            "disabledActions": [],
-        }
-        return {**defaults, **(json.loads(row["body"]) if row else {})}
+        return read_settings(svc["get_db"])
 
     def event(key, kind, reference, value):
         svc["record_axis_activity"](key, kind, reference, value)
@@ -293,15 +302,35 @@ def register(app, svc):
                 "Update Documentation",
                 "Documentation update",
             }:
-                learning = memory_for_ticket(db, key)
-                for item in learning:
+                snapshots = {key: detail.get("updated")}
+                for item in memory_for_ticket(db, key):
+                    if not review_accessible(
+                        db, svc, item["review_id"], include_anchor=True
+                    ):
+                        continue
+                    saved = json.loads(item["details"]) if item["details"] else {}
+                    evidence = saved.get("functionalEvidence") or {}
+                    if evidence.get("method") == "Jira quotation":
+                        origin = evidence["issueKey"]
+                        if origin not in snapshots:
+                            try:
+                                snapshots[origin] = get_issue(svc, origin, "updated")[
+                                    "fields"
+                                ].get("updated")
+                            except RuntimeError:
+                                snapshots[origin] = None
+                        if (
+                            not snapshots[origin]
+                            or snapshots[origin] != evidence["updated"]
+                        ):
+                            continue
                     add(
                         f"learning:{item['id']}:v{item['version']}",
                         f"Validated {CATEGORIES[item['category']].lower()} for {key}",
                         item["guidance"],
                         "AXIS Word review guidance",
                     )
-                if learning:
+                if any(item["id"].startswith("learning:") for item in sources):
                     coverage.append(
                         "Validated Word review guidance is scoped to this Jira."
                     )
@@ -623,21 +652,11 @@ def register(app, svc):
             )
 
         def cached(model):
-            if data.get("regenerate") or not config["cacheHours"]:
+            if data.get("regenerate"):
                 return None
-            db = svc["get_db"]()
-            try:
-                row = db.execute(
-                    "SELECT * FROM intelligence_cache WHERE cache_key=?",
-                    (cache_key(model),),
-                ).fetchone()
-            finally:
-                db.close()
-            if row and datetime.fromisoformat(row["created_at"]) > (
-                datetime.now(timezone.utc) - timedelta(hours=config["cacheHours"])
-            ):
-                return json.loads(row["response"])
-            return None
+            return cached_response(
+                svc["get_db"], cache_key(model), config["cacheHours"]
+            )
 
         schema = {
             "type": "object",
@@ -844,17 +863,7 @@ def register(app, svc):
                 ),
             )
             if not use_cache and config["cacheHours"]:
-                expiry = datetime.now(timezone.utc) - timedelta(
-                    hours=config["cacheHours"]
-                )
-                db.execute(
-                    "DELETE FROM intelligence_cache WHERE created_at < ?",
-                    (expiry.isoformat(),),
-                )
-                db.execute(
-                    "INSERT INTO intelligence_cache VALUES(?,?,?) ON CONFLICT(cache_key) DO UPDATE SET response=excluded.response,created_at=excluded.created_at",
-                    (cache_key(model), json.dumps(result), now),
-                )
+                store_response(db, cache_key(model), result, config["cacheHours"])
             db.commit()
         finally:
             db.close()

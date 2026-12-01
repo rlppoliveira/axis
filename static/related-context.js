@@ -27,6 +27,13 @@ function resetRelatedWorkspace() {
   integrationDetails.open = false;
   reuse.open = false;
   discovery.open = false;
+  learningLibrary.open = false;
+  learningLibrary.querySelector("form").reset();
+  $("#learning-library-results").replaceChildren();
+  knowledgeSourceCatalog.open = false;
+  knowledgeSourceForm.reset();
+  $("#knowledge-source-state").textContent = "";
+  $("#knowledge-source-list").replaceChildren();
   discovery.querySelector("form").reset();
   $("#knowledge-results").replaceChildren();
   $("#knowledge-feedback").textContent = "";
@@ -152,6 +159,164 @@ discovery.innerHTML = `<summary>Validate idea</summary>
   <p class="panel-hint" id="knowledge-feedback" role="status"></p>
   <div id="knowledge-results"></div>`;
 addDetails.before(discovery);
+const learningLibrary = document.createElement("details");
+learningLibrary.id = "knowledge-learning-memory";
+learningLibrary.className = "overview-disclosure";
+learningLibrary.innerHTML = `<summary>Learning Memory</summary>
+  <form class="panel-form">
+    <label>Search validated guidance<input class="text-input" maxlength="500" type="search" name="q"></label>
+    <button type="submit" class="history-button">Search learning</button>
+  </form>
+  <div id="learning-library-results" aria-live="polite"></div>`;
+discovery.after(learningLibrary);
+const learningSearch = learningLibrary.querySelector("form");
+function loadLearningLibrary() {
+  const key = sideEditor.key;
+  const serial = jiraQuickViewSerial;
+  if (!key) return;
+  const area = $("#learning-library-results");
+  sideAction(async () => {
+    area.textContent = "Loading learning…";
+    try {
+      const result = await draftRequest(
+        `/api/issues/${encodeURIComponent(key)}/knowledge/learning?q=${encodeURIComponent(learningSearch.elements.q.value)}`,
+      );
+      if (serial !== jiraQuickViewSerial) return;
+      area.innerHTML =
+        result.items
+          .map(
+            (item) => `<article class="context-entry">
+        <small>${escapeHtml(item.category)} · ${escapeHtml(item.state)} · ${escapeHtml(item.scope)}${item.scopeValue ? ` · ${escapeHtml(item.scopeValue)}` : ""}${item.outdated && item.state === "validated" ? " · Evidence needs revalidation" : ""}</small>
+        <p>${escapeHtml(item.guidance)}</p>
+        <p class="panel-hint">${escapeHtml(item.issueKey)} · v${item.version}</p>
+        ${wordReviewLink(item.review)}
+      </article>`,
+          )
+          .join("") || '<p class="panel-hint">No learning records matched.</p>';
+    } catch (error) {
+      if (serial === jiraQuickViewSerial) area.textContent = error.message;
+    }
+  });
+}
+learningLibrary.addEventListener("toggle", () => {
+  if (learningLibrary.open) loadLearningLibrary();
+});
+learningSearch.onsubmit = (event) => {
+  event.preventDefault();
+  loadLearningLibrary();
+};
+const knowledgeSourceCatalog = document.createElement("details");
+knowledgeSourceCatalog.id = "knowledge-source-catalog";
+knowledgeSourceCatalog.className = "overview-disclosure";
+knowledgeSourceCatalog.innerHTML = `
+  <summary>Index documentation source</summary>
+  <form class="panel-form">
+    <label>Source type<select class="text-input" name="kind" required></select></label>
+    <label>Product scope<select class="text-input" name="productScope" required></select></label>
+    <label>Title<input class="text-input" name="title" maxlength="200" required></label>
+    <label>Source reference<input class="text-input" name="reference" maxlength="200" required></label>
+    <label>Source version<input class="text-input" name="version" maxlength="100" required></label>
+    <label>Source link (optional)<input class="text-input" name="url" type="url" maxlength="1000"></label>
+    <label data-production-date hidden>Production verification date<input class="text-input" name="verifiedOn" type="date"></label>
+    <label>File (optional)<input class="text-input" name="document" type="file" accept=".docx,.md,.txt"></label>
+    <label>Excerpt (if no file)<textarea class="text-input" name="excerpt" rows="4" maxlength="96000"></textarea></label>
+    <label><input type="checkbox" name="authorized" value="yes" required> I am authorized to share this source with users who can access this Jira and its project.</label>
+    <button class="history-button" type="submit" disabled>Index version</button>
+  </form>
+  <p class="panel-hint" id="knowledge-source-state" role="status"></p>
+  <div id="knowledge-source-list"></div>`;
+discovery.insertBefore(knowledgeSourceCatalog, $("#knowledge-feedback"));
+const knowledgeSourceForm = knowledgeSourceCatalog.querySelector("form");
+const knowledgeSourceButton = knowledgeSourceForm.querySelector("button");
+
+function knowledgeSourcePath(key) {
+  return `/api/issues/${encodeURIComponent(key)}/knowledge/sources`;
+}
+
+function updateKnowledgeSourceType() {
+  const { kind, productScope, verifiedOn } = knowledgeSourceForm.elements;
+  const vendor = kind.value.startsWith("Broadcom");
+  if (vendor) productScope.value = "Standard Clarity";
+  productScope.disabled = vendor;
+  const production = kind.value === "Production verification";
+  verifiedOn.required = production;
+  knowledgeSourceForm.querySelector("[data-production-date]").hidden =
+    !production;
+}
+knowledgeSourceForm.elements.kind.onchange = updateKnowledgeSourceType;
+
+async function loadKnowledgeSources(key, serial) {
+  const result = await draftRequest(knowledgeSourcePath(key));
+  if (serial !== jiraQuickViewSerial) return;
+  for (const [name, values] of [
+    ["kind", result.kinds],
+    ["productScope", result.productScopes],
+  ]) {
+    const select = knowledgeSourceForm.elements[name];
+    const current = select.value;
+    select.replaceChildren(...values.map((value) => new Option(value, value)));
+    if (values.includes(current)) select.value = current;
+  }
+  updateKnowledgeSourceType();
+  $("#knowledge-source-list").innerHTML =
+    result.sources
+      .map(
+        (source) =>
+          `<article class="context-entry"><strong>${escapeHtml(source.title)}</strong>
+      <p>${escapeHtml(source.kind)} · ${escapeHtml(source.product_scope)} · ${escapeHtml(source.version)} · ${escapeHtml(source.issue_key)}</p>
+      ${source.issue_key === key ? `<button class="history-button" type="button" data-withdraw-source="${escapeHtml(source.source_id)}" data-source-version="${escapeHtml(source.version)}">Withdraw from search</button>` : ""}
+    </article>`,
+      )
+      .join("") ||
+    '<p class="panel-hint">No active sources for this project.</p>';
+}
+function withKnowledgeSources(action, feedback) {
+  const key = sideEditor.key;
+  const serial = jiraQuickViewSerial;
+  if (!key) return;
+  sideAction(async () => {
+    knowledgeSourceButton.disabled = true;
+    const state = $("#knowledge-source-state");
+    try {
+      await action(knowledgeSourcePath(key));
+      await loadKnowledgeSources(key, serial);
+      if (serial === jiraQuickViewSerial) state.textContent = feedback;
+    } catch (error) {
+      if (serial === jiraQuickViewSerial) state.textContent = error.message;
+    } finally {
+      if (serial === jiraQuickViewSerial)
+        knowledgeSourceButton.disabled = false;
+    }
+  });
+}
+knowledgeSourceCatalog.addEventListener("toggle", () => {
+  if (knowledgeSourceCatalog.open) withKnowledgeSources(async () => {}, "");
+});
+knowledgeSourceForm.onsubmit = (event) => {
+  event.preventDefault();
+  const fields = new FormData(knowledgeSourceForm);
+  withKnowledgeSources(async (path) => {
+    await draftRequest(path, "POST", fields);
+    knowledgeSourceForm.elements.document.value = "";
+    knowledgeSourceForm.elements.excerpt.value = "";
+  }, "Source version indexed.");
+};
+$("#knowledge-source-list").onclick = (event) => {
+  const button = event.target.closest("[data-withdraw-source]");
+  if (!button) return;
+  button.disabled = true;
+  withKnowledgeSources(async (path) => {
+    try {
+      await draftRequest(path, "DELETE", {
+        id: button.dataset.withdrawSource,
+        version: button.dataset.sourceVersion,
+      });
+    } finally {
+      button.disabled = false;
+    }
+  }, "Source withdrawn from search.");
+};
+
 function openKnowledgeDiscovery(objective) {
   switchQuickTab("related");
   discovery.open = true;
@@ -226,8 +391,10 @@ function renderKnowledgeResults(data, workspace = false) {
             ${evidence.workflowStatus ? ` · Source status: ${escapeHtml(evidence.workflowStatus)}` : ""}
             ${evidence.fixVersions?.length ? ` · Jira fix versions: ${escapeHtml(evidence.fixVersions.join(", "))}` : ""}
             ${evidence.sourceVersion ? ` · Source version: ${escapeHtml(evidence.sourceVersion)}` : ""}
+            ${evidence.productScope ? ` · ${escapeHtml(evidence.productScope)}` : ""}
             ${evidence.updated ? ` · ${escapeHtml(formatNoteTimestamp(evidence.updated))}` : ""}</small>
             ${evidence.evidenceOrigin ? `<p class="panel-hint">${escapeHtml(evidence.evidenceOrigin)}</p>` : ""}
+            ${evidence.verifiedOn ? `<p class="panel-hint">${escapeHtml(evidence.productionEvidence)} · ${escapeHtml(evidence.verifiedOn)}</p>` : ""}
             <div>${sourceAction}</div></article>`;
       })
       .join("")

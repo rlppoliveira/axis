@@ -7,10 +7,6 @@ const state = {
   role: "all",
   search: "",
   selectedKey: null,
-  wordPreviewIssueKey: null,
-  wordPreviewSerial: 0,
-  wordChangeMode: "insert",
-  wordHeadings: [],
   scope: "mine",
   accountId: "",
   personName: "",
@@ -29,12 +25,16 @@ const documentationState = {
   busy: false,
   markTarget: "",
   markItems: [],
+  project: "",
+  release: "",
+  releaseKeys: null,
+  releasePending: false,
+  status: "",
 };
 const wordBatchState = {
   items: [],
-  changes: new Map(),
-  switching: false,
   baseDraftId: "",
+  issueKey: "",
 };
 const $ = (selector) => document.querySelector(selector);
 const workspaceSettingsState = {
@@ -627,6 +627,7 @@ function documentationIssues() {
       ? { ...current, documentationQueued: true }
       : {
           key: item.issue_key,
+          projectKey: item.issue_key.slice(0, item.issue_key.lastIndexOf("-")),
           summary: item.summary,
           status: item.status,
           statusCategory: "done",
@@ -652,6 +653,12 @@ function documentationIssues() {
         (documentationState.view === "all" ||
           documentationMark(issue.key).state === documentationState.view) &&
         !isDocumentationExcluded(issue) &&
+        (!documentationState.project ||
+          issue.projectKey === documentationState.project) &&
+        (!documentationState.release ||
+          documentationState.releaseKeys?.has(issue.key)) &&
+        (!documentationState.status ||
+          issue.status === documentationState.status) &&
         matchesSprintFilter(issue) &&
         (!query ||
           `${issue.key} ${issue.summary} ${issue.nextStep || ""}`
@@ -694,22 +701,64 @@ function documentationGuideVersion(issueKey, mark) {
   return batch?.guide_version || "";
 }
 function selectedDocumentationItems() {
-  return documentationIssues()
-    .filter(
-      (issue) =>
-        documentationState.selected.has(issue.key) &&
-        documentationMark(issue.key).state === "queued",
+  return [...documentationState.selected]
+    .filter((key) => documentationMark(key).state === "queued")
+    .map((key) => {
+      const issue =
+        state.issues.find((item) => item.key === key) || documentationMark(key);
+      return {
+        key,
+        summary: issue.summary,
+        status: issue.status,
+        version: documentationMark(key).version || 0,
+      };
+    });
+}
+function renderDocumentationFilters() {
+  const projects = [
+    ...state.issues.map(({ projectKey }) => projectKey),
+    ...state.documentationItems.map(({ issue_key }) =>
+      issue_key.slice(0, issue_key.lastIndexOf("-")),
+    ),
+  ];
+  const statuses = [
+    ...state.issues.map(({ status }) => status),
+    ...state.documentationItems.map(({ status }) => status),
+  ];
+  for (const [selector, label, values, selected] of [
+    [
+      "#documentation-project",
+      "All projects",
+      projects,
+      documentationState.project,
+    ],
+    [
+      "#documentation-status",
+      "All statuses",
+      statuses,
+      documentationState.status,
+    ],
+  ]) {
+    const select = $(selector);
+    const options = [...new Set([...values, selected].filter(Boolean))].sort();
+    if (
+      select.options.length === options.length + 1 &&
+      options.every((value, index) => select.options[index + 1].value === value)
     )
-    .map((issue) => ({
-      key: issue.key,
-      summary: issue.summary,
-      status: issue.status,
-      version: documentationMark(issue.key).version || 0,
-    }));
+      continue;
+    select.replaceChildren(
+      new Option(label, ""),
+      ...options.map((value) => new Option(value, value)),
+    );
+    select.value = selected;
+  }
 }
 function renderDocumentationControls(shown) {
   const active = state.filter === "documentation";
   $("#documentation-toolbar").hidden = !active;
+  if (active && $("#documentation-reviews").hidden)
+    void refreshDocumentationReviews();
+  $("#documentation-reviews").hidden = !active;
   $("#documentation-select-heading").hidden =
     !active || !documentationState.selecting;
   if (!active) {
@@ -719,9 +768,7 @@ function renderDocumentationControls(shown) {
   const eligible = shown.filter(
     (issue) => documentationMark(issue.key).state === "queued",
   );
-  const visible = new Set(eligible.map((issue) => issue.key));
-  for (const key of documentationState.selected)
-    if (!visible.has(key)) documentationState.selected.delete(key);
+  if (active) renderDocumentationFilters();
   const count = documentationState.selected.size;
   $("#documentation-selection-count").textContent =
     `${count} Jira${count === 1 ? "" : "s"} selected for documentation`;
@@ -736,18 +783,37 @@ function renderDocumentationControls(shown) {
         ? "Guide: choose a current draft"
         : "Guide: choose a DOCX";
   $("#documentation-selection-tray").hidden = !active || count === 0;
-  $("#documentation-selection-error").hidden = count <= 5;
-  $("#documentation-select-mode").textContent = documentationState.selecting
-    ? "Exit selection"
-    : "Select for documentation";
+  const batchLimit = state.documentationBatchLimit || 5;
+  $("#documentation-selection-error").hidden = count <= batchLimit;
+  $("#documentation-selection-error").textContent =
+    `This batch exceeds the ${batchLimit}-Jira limit.`;
+  const selectMode = $("#documentation-select-mode");
+  selectMode.setAttribute(
+    "aria-expanded",
+    String(documentationState.selecting),
+  );
+  const selectLabel = selectMode.querySelector("span") || selectMode;
+  selectLabel.textContent = documentationState.selecting
+    ? "Cancel selection"
+    : "Update User Guide";
   $("#documentation-review").textContent = documentationState.busy
     ? "Creating draft…"
-    : `Create draft with ${count} Jira${count === 1 ? "" : "s"}`;
+    : `Review ${count} selected Jira${count === 1 ? "" : "s"}`;
+  $("#documentation-selection-error").textContent =
+    `Analysis will use ${Math.ceil(count / batchLimit)} batches of up to ${batchLimit} tickets.`;
   const selectAll = $("#documentation-select-all");
-  selectAll.checked = count > 0 && count === eligible.length;
-  selectAll.indeterminate = count > 0 && count < eligible.length;
-  selectAll.disabled = documentationState.busy || eligible.length === 0;
-  $("#documentation-select-mode").disabled = documentationState.busy;
+  const matchingSelected = eligible.filter(({ key }) =>
+    documentationState.selected.has(key),
+  ).length;
+  selectAll.checked =
+    matchingSelected > 0 && matchingSelected === eligible.length;
+  selectAll.indeterminate = matchingSelected > 0 && !selectAll.checked;
+  selectAll.disabled =
+    documentationState.busy ||
+    !state.issuePagesComplete ||
+    documentationState.releasePending ||
+    eligible.length === 0;
+  selectMode.disabled = documentationState.busy;
   $("#documentation-clear-selection").disabled = documentationState.busy;
   for (const selector of [
     "#documentation-exclude",
@@ -767,7 +833,7 @@ function renderDocumentationControls(shown) {
   $("#documentation-review").disabled =
     documentationState.busy ||
     count === 0 ||
-    count > 5 ||
+    documentationState.releasePending ||
     [...documentationState.selected].some(
       (key) => documentationMark(key).state !== "queued",
     );
@@ -915,6 +981,8 @@ async function loadIssues() {
   const errorBanner = $("#error-banner");
   let hasPartialResults = false;
   refresh.disabled = true;
+  state.issuePagesComplete = false;
+  $("#documentation-select-all").disabled = true;
   errorBanner.hidden = true;
   $("#updated-label").textContent = "Refreshing your Jira tickets…";
   try {
@@ -940,6 +1008,7 @@ async function loadIssues() {
       errorBanner.hidden = false;
     }
     state.demoMode = Boolean(config.demoMode);
+    state.documentationBatchLimit = config.documentationBatchLimit || 5;
     $(".setup-hint").hidden = state.demoMode;
     $("#publish-comment").textContent = state.demoMode
       ? "Simulate comment"
@@ -1026,6 +1095,8 @@ async function loadIssues() {
         ? "Demo · local data"
         : "Atlassian connected";
     } while (nextToken);
+    state.issuePagesComplete = true;
+    renderIssues();
     $("#updated-label").textContent =
       `Updated ${new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date())}`;
     $("#connection-dot").className = "connection-dot connected";
@@ -1084,121 +1155,6 @@ async function queueIssueForDocumentation(issueKey) {
   renderIssues();
   return true;
 }
-function openWordPreview(issueKey, batchItems = []) {
-  const issue = documentationIssues().find((item) => item.key === issueKey);
-  if (!issue) return;
-  wordBatchState.items = batchItems;
-  wordBatchState.changes = new Map();
-  $("#word-batch-fields").hidden = batchItems.length === 0;
-  $("#word-batch-ticket").innerHTML = batchItems
-    .map(
-      (item) =>
-        `<option value="${escapeHtml(item.key)}">${escapeHtml(item.key)} · ${escapeHtml(item.summary)}</option>`,
-    )
-    .join("");
-  $("#word-preview-download").textContent = batchItems.length
-    ? "Download tracked batch"
-    : "Download tracked review copy";
-  state.wordPreviewIssueKey = issueKey;
-  const serial = ++state.wordPreviewSerial;
-  state.wordChangeMode = "insert";
-  state.wordHeadings = [];
-  $("#word-preview-key").textContent = issueKey;
-  $("#word-jira-summary").textContent = issue.summary;
-  $("#word-jira-description").textContent = "Loading Jira description…";
-  $("#word-source-feedback").textContent = "";
-  $("#word-document-file").value = "";
-  $("#word-section-heading").innerHTML =
-    '<option value="">Choose a document first</option>';
-  $("#word-section-heading").disabled = true;
-  $("#word-mode-insert").checked = true;
-  $("#word-mode-update").checked = false;
-  $("#word-mode-update").disabled = true;
-  $("#word-target-label").hidden = true;
-  $("#word-target-paragraph").innerHTML = "";
-  $("#word-target-paragraph").hidden = true;
-  $("#word-target-paragraph").disabled = true;
-  $("#word-paragraph-label").textContent = "Paragraph to add";
-  $("#word-paragraph").value = "";
-  $("#word-paragraph").disabled = true;
-  $("#word-inspect").disabled = true;
-  $("#word-preview-download").disabled = true;
-  $("#word-preview-feedback").textContent = "";
-  $("#word-preview-dialog").showModal();
-  return loadWordIssueContext(issueKey, serial);
-}
-async function loadWordIssueContext(issueKey, serial) {
-  try {
-    const response = await fetch(
-      `/api/issues/${encodeURIComponent(issueKey)}/jira?section=overview`,
-    );
-    const data = await response.json();
-    if (serial !== state.wordPreviewSerial) return;
-    if (!response.ok)
-      throw new Error(data.error || "Could not load Jira description.");
-    renderJiraRichText(
-      "#word-jira-description",
-      data.description,
-      data.descriptionHtml,
-      issueKey,
-      data.attachments,
-    );
-  } catch (error) {
-    if (serial === state.wordPreviewSerial)
-      $("#word-source-feedback").textContent = error.message;
-  }
-}
-function updateWordPreviewAvailability() {
-  const hasFile = Boolean(($("#word-document-file").files || [])[0]);
-  const hasHeading = Boolean($("#word-section-heading").value);
-  const hasTarget = Boolean($("#word-target-paragraph").value);
-  const hasBody = Boolean($("#word-paragraph").value.trim());
-  $("#word-inspect").disabled = !hasFile;
-  $("#word-preview-download").disabled =
-    !hasFile ||
-    !hasHeading ||
-    !hasBody ||
-    (state.wordChangeMode === "update" && !hasTarget);
-  if (wordBatchState.items.length) {
-    captureWordBatchChange();
-    const reviewed = wordBatchState.items.filter((item) =>
-      validWordBatchChange(wordBatchState.changes.get(item.key)),
-    ).length;
-    $("#word-batch-progress").textContent =
-      `${reviewed} of ${wordBatchState.items.length} changes prepared`;
-    $("#word-preview-download").disabled =
-      !hasFile || reviewed !== wordBatchState.items.length;
-  }
-}
-function validWordBatchChange(change) {
-  return Boolean(
-    change &&
-    change.body?.trim() &&
-    change.paragraphIndex !== "" &&
-    (change.mode !== "update" || change.targetParagraphIndex !== ""),
-  );
-}
-function captureWordBatchChange() {
-  if (
-    !wordBatchState.items.length ||
-    wordBatchState.switching ||
-    $("#word-paragraph").disabled
-  )
-    return;
-  wordBatchState.changes.set(state.wordPreviewIssueKey, {
-    paragraphIndex: $("#word-section-heading").value,
-    mode: state.wordChangeMode,
-    targetParagraphIndex:
-      state.wordChangeMode === "update"
-        ? $("#word-target-paragraph").value
-        : "",
-    afterParagraphIndex:
-      state.wordChangeMode === "insert"
-        ? $("#word-target-paragraph").value
-        : "",
-    body: $("#word-paragraph").value,
-  });
-}
 function currentDocumentationDrafts() {
   return (state.documentationDrafts || []).filter((batch) =>
     (batch.items || []).some((item) => {
@@ -1211,51 +1167,16 @@ function currentDocumentationDrafts() {
     }),
   );
 }
-function updateLocalDraftSource() {
-  const value = $("#word-draft-base").value;
-  wordBatchState.baseDraftId = currentDocumentationDrafts().some(
-    (batch) => batch.id === value,
-  )
-    ? value
-    : "";
-  $("#word-upload-source").hidden = value !== "";
-  $("#word-create-local-draft").disabled =
-    documentationState.busy ||
-    (!wordBatchState.baseDraftId &&
-      (value !== "" || !$("#word-document-file").files?.[0]));
-}
 function openSelectedWordBatch() {
   const items = selectedDocumentationItems();
-  if (
-    !items.length ||
-    items.length > 5 ||
-    items.some((item) => documentationMark(item.key).state !== "queued")
-  ) {
+  if (!items.length || documentationState.releasePending) return;
+  const { project, release, releaseKeys } = documentationState;
+  if (release && items.some(({ key }) => !releaseKeys?.has(key))) {
     $("#documentation-feedback").textContent =
-      "Select up to 5 Pending tickets for a local draft.";
+      "Clear tickets outside the selected release before continuing.";
     return;
   }
-  wordBatchState.items = items;
-  wordBatchState.changes.clear();
-  $("#word-preview-title").textContent = "Create local documentation draft";
-  $("#word-preview-key").textContent =
-    `${items.length} Jira${items.length === 1 ? "" : "s"} selected`;
-  $("#word-draft-selected").textContent = items
-    .map((item) => item.key)
-    .join(", ");
-  $("#word-document-file").value = "";
-  const current = currentDocumentationDrafts();
-  $("#word-draft-base").innerHTML =
-    `${current.length > 1 ? '<option value="__choose__" disabled>Choose a current draft</option>' : ""}${current.map((batch) => `<option value="${escapeHtml(batch.id)}">${escapeHtml(String(batch.source_filename || "Word guide").replace(/_/g, " "))}${batch.guide_version ? ` · v${escapeHtml(batch.guide_version)}` : ""}</option>`).join("")}<option value="">${current.length ? "Upload another guide" : "Upload a guide"}</option>`;
-  $("#word-draft-base").value =
-    current.length === 1
-      ? current[0].id
-      : current.length > 1
-        ? "__choose__"
-        : "";
-  updateLocalDraftSource();
-  $("#word-preview-feedback").textContent = "";
-  $("#word-preview-dialog").showModal();
+  void openWordWork(items, "", "update", { project, versionId: release });
 }
 async function updateSelectedWordAutomatically() {
   const file = $("#word-document-file").files?.[0];
@@ -1268,7 +1189,7 @@ async function updateSelectedWordAutomatically() {
     return;
   documentationState.busy = true;
   $("#word-preview-feedback").textContent =
-    "Drafting locally with Qwen3. This may take a few minutes…";
+    "Drafting with the local AI model. This may take a few minutes…";
   renderIssues();
   $("#word-create-local-draft").disabled = true;
   $("#word-preview-close").disabled = true;
@@ -1321,7 +1242,7 @@ async function updateSelectedWordAutomatically() {
     const exceptionText = exceptionItems.map(
       (item) => `${item.key} (${documentationExceptionMessage(item.reason)})`,
     );
-    const resultMessage = `Local draft saved: ${draftedCount} included; ${exceptionItems.length} need review.${exceptionText.length ? ` ${exceptionText.join("; ")}.` : ""}`;
+    const resultMessage = `Local draft saved: ${draftedCount} included; ${exceptionItems.length} need review.${exceptionText.length ? ` ${exceptionText.join("; ")}.` : ""}${draft.wordWarning ? ` ${draft.wordWarning}` : ""}`;
     $("#word-preview-feedback").textContent = resultMessage;
     $("#documentation-feedback").textContent = resultMessage;
     renderIssues();
@@ -1476,197 +1397,6 @@ function openDraftPublication(batchId) {
       version: documentationMark(item.issue_key).version || item.version,
     }));
   openDocumentationMark("documented", items);
-}
-async function switchWordBatchTicket(issueKey) {
-  captureWordBatchChange();
-  const item = wordBatchState.items.find((entry) => entry.key === issueKey);
-  if (!item) return;
-  wordBatchState.switching = true;
-  state.wordPreviewIssueKey = issueKey;
-  const serial = ++state.wordPreviewSerial;
-  $("#word-preview-key").textContent = issueKey;
-  $("#word-jira-summary").textContent = item.summary;
-  $("#word-jira-description").textContent = "Loading Jira description…";
-  const change = wordBatchState.changes.get(issueKey);
-  state.wordChangeMode = change?.mode || "insert";
-  $("#word-mode-insert").checked = state.wordChangeMode === "insert";
-  $("#word-mode-update").checked = state.wordChangeMode === "update";
-  $("#word-section-heading").value =
-    change?.paragraphIndex ??
-    String(state.wordHeadings[0]?.paragraphIndex ?? "");
-  updateWordTargetOptions();
-  if (change) {
-    $("#word-target-paragraph").value =
-      change.mode === "update"
-        ? change.targetParagraphIndex
-        : change.afterParagraphIndex;
-    $("#word-paragraph").value = change.body;
-  } else {
-    $("#word-paragraph").value = "";
-  }
-  wordBatchState.switching = false;
-  updateWordPreviewAvailability();
-  return loadWordIssueContext(issueKey, serial);
-}
-function updateWordTargetOptions() {
-  const headingIndex = $("#word-section-heading").value;
-  const heading = state.wordHeadings.find(
-    (item) => String(item.paragraphIndex) === headingIndex,
-  );
-  const paragraphs = heading?.paragraphs || [];
-  const replaceableParagraphs = paragraphs.filter(
-    (paragraph) => paragraph.replaceable,
-  );
-  const target = $("#word-target-paragraph");
-  $("#word-mode-update").disabled = replaceableParagraphs.length === 0;
-  let isUpdate = state.wordChangeMode === "update";
-  if (state.wordChangeMode === "update" && replaceableParagraphs.length === 0) {
-    state.wordChangeMode = "insert";
-    isUpdate = false;
-    $("#word-mode-insert").checked = true;
-    $("#word-mode-update").checked = false;
-    $("#word-preview-feedback").textContent =
-      "This section has no plain text paragraph that can be replaced safely. Insert remains available.";
-  }
-  target.innerHTML = isUpdate
-    ? replaceableParagraphs
-        .map(
-          (paragraph) =>
-            `<option value="${paragraph.paragraphIndex}">${escapeHtml(paragraph.text)} · ${escapeHtml(paragraph.style)}</option>`,
-        )
-        .join("")
-    : `<option value="">After section heading</option>${paragraphs.map((paragraph) => `<option value="${paragraph.paragraphIndex}">After: ${escapeHtml(paragraph.text)} · ${escapeHtml(paragraph.style)}</option>`).join("")}`;
-  $("#word-target-label").hidden = !heading;
-  target.hidden = !heading;
-  target.disabled =
-    !heading || (isUpdate && replaceableParagraphs.length === 0);
-  $("#word-target-label").textContent = isUpdate
-    ? "Paragraph to update"
-    : "Insert position";
-  $("#word-paragraph-label").textContent = isUpdate
-    ? "Replacement paragraph"
-    : "Paragraph to add";
-  $("#word-paragraph").disabled = !heading;
-  if (isUpdate && replaceableParagraphs.length) {
-    target.value = String(replaceableParagraphs[0].paragraphIndex);
-    $("#word-paragraph").value = replaceableParagraphs[0].text;
-  } else if (!isUpdate) {
-    target.value = "";
-    $("#word-paragraph").value = "";
-  }
-  updateWordPreviewAvailability();
-}
-function updateWordTargetText() {
-  if (state.wordChangeMode !== "update") {
-    updateWordPreviewAvailability();
-    return;
-  }
-  const heading = state.wordHeadings.find(
-    (item) => String(item.paragraphIndex) === $("#word-section-heading").value,
-  );
-  const paragraph = heading?.paragraphs.find(
-    (item) => String(item.paragraphIndex) === $("#word-target-paragraph").value,
-  );
-  if (paragraph) $("#word-paragraph").value = paragraph.text;
-  updateWordPreviewAvailability();
-}
-async function inspectWordDocument() {
-  const file = $("#word-document-file").files[0];
-  if (!file) return;
-  const form = new FormData();
-  form.append("document", file);
-  $("#word-preview-feedback").textContent = "Reading document structure…";
-  try {
-    const response = await fetch("/api/documentation/docx/inspect", {
-      method: "POST",
-      headers: { "X-CSRF-Token": state.csrfToken },
-      body: form,
-    });
-    const data = await response.json();
-    if (!response.ok)
-      throw new Error(data.error || "Could not read this Word document.");
-    state.wordHeadings = data.headings;
-    const select = $("#word-section-heading");
-    select.innerHTML = data.headings
-      .map(
-        (heading) =>
-          `<option value="${heading.paragraphIndex}">${escapeHtml(heading.text)} · ${escapeHtml(heading.style)}</option>`,
-      )
-      .join("");
-    select.disabled = data.headings.length === 0;
-    $("#word-preview-feedback").textContent = data.headings.length
-      ? `${data.headings.length} headings and ${data.tableCount} tables found. The source file will not be changed.`
-      : "No Word headings were found.";
-    updateWordTargetOptions();
-  } catch (error) {
-    $("#word-preview-feedback").textContent = error.message;
-  }
-}
-async function downloadWordPreview() {
-  const file = $("#word-document-file").files[0];
-  if (!file || !state.wordPreviewIssueKey) return;
-  const form = new FormData();
-  form.append("document", file);
-  form.append("paragraphIndex", $("#word-section-heading").value);
-  form.append("mode", state.wordChangeMode);
-  if (state.wordChangeMode === "update") {
-    form.append("targetParagraphIndex", $("#word-target-paragraph").value);
-  } else if ($("#word-target-paragraph").value) {
-    form.append("afterParagraphIndex", $("#word-target-paragraph").value);
-  }
-  form.append("body", $("#word-paragraph").value);
-  const batch = wordBatchState.items.length > 0;
-  if (batch) {
-    captureWordBatchChange();
-    if (
-      !wordBatchState.items.every((item) =>
-        validWordBatchChange(wordBatchState.changes.get(item.key)),
-      )
-    )
-      return;
-    form.append(
-      "changes",
-      JSON.stringify(
-        wordBatchState.items.map((item) => ({
-          key: item.key,
-          version: item.version,
-          ...wordBatchState.changes.get(item.key),
-        })),
-      ),
-    );
-  }
-  $("#word-preview-download").disabled = true;
-  $("#word-preview-feedback").textContent = "Preparing Word review copy…";
-  try {
-    const response = await fetch(
-      batch
-        ? "/api/documentation/batch-preview"
-        : `/api/issues/${encodeURIComponent(state.wordPreviewIssueKey)}/documentation/preview`,
-      {
-        method: "POST",
-        headers: { "X-CSRF-Token": state.csrfToken },
-        body: form,
-      },
-    );
-    if (!response.ok) {
-      const data = await response.json();
-      throw new Error(data.error || "Could not prepare the Word review copy.");
-    }
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = batch
-      ? "documentation_batch_tracked_review.docx"
-      : `${state.wordPreviewIssueKey}_tracked_word_review.docx`;
-    link.click();
-    URL.revokeObjectURL(url);
-    $("#word-preview-feedback").textContent =
-      "Tracked review copy downloaded. Review the changes in Word; refresh the table of contents if needed.";
-  } catch (error) {
-    $("#word-preview-feedback").textContent = error.message;
-  } finally {
-    updateWordPreviewAvailability();
-  }
 }
 function renderPeopleResults(people) {
   $("#person-results").innerHTML = people
@@ -2000,6 +1730,10 @@ function closeJiraQuickView() {
 }
 function openJiraQuickView(issueKey, trigger, linkedIssue = null) {
   if (sideEditor.busy) return;
+  if (!$("#jira-quick-view").hidden && sideEditor.key === issueKey) {
+    switchQuickTab("overview");
+    return;
+  }
   if (
     !$("#jira-quick-view").hidden &&
     sideHasEdits() &&
@@ -2053,7 +1787,7 @@ function openJiraQuickView(issueKey, trigger, linkedIssue = null) {
 async function loadJiraQuickDetails(issueKey, serial) {
   try {
     const data = await draftRequest(
-      `/api/issues/${encodeURIComponent(issueKey)}/jira`,
+      `/api/issues/${encodeURIComponent(issueKey)}/jira?section=overview`,
     );
     if (serial !== jiraQuickViewSerial || $("#jira-quick-view").hidden) return;
     renderTicketAttachments(data.attachments || []);
@@ -3407,14 +3141,71 @@ function buildDigest() {
 }
 $("#refresh-button").addEventListener("click", loadIssues);
 $("#documentation-select-all").addEventListener("change", (event) => {
-  if (documentationState.busy) return;
-  documentationState.selected = event.target.checked
-    ? new Set(
-        filteredIssues()
-          .filter((issue) => documentationMark(issue.key).state === "queued")
-          .map((issue) => issue.key),
-      )
-    : new Set();
+  if (event.target.disabled) return;
+  for (const issue of filteredIssues()) {
+    if (documentationMark(issue.key).state !== "queued") continue;
+    if (event.target.checked) documentationState.selected.add(issue.key);
+    else documentationState.selected.delete(issue.key);
+  }
+  renderIssues();
+});
+let documentationFilterSequence = 0;
+$("#documentation-project").addEventListener("change", async ({ target }) => {
+  const sequence = ++documentationFilterSequence;
+  documentationState.project = target.value;
+  documentationState.release = "";
+  documentationState.releaseKeys = null;
+  documentationState.releasePending = false;
+  const control = $("#documentation-version");
+  control.disabled = true;
+  control.replaceChildren(new Option("All releases", ""));
+  $("#documentation-feedback").textContent = "";
+  renderIssues();
+  if (!target.value) return;
+  try {
+    const { versions } = await draftRequest(
+      `/api/documentation/word-work/releases?project=${encodeURIComponent(target.value)}`,
+    );
+    if (sequence !== documentationFilterSequence) return;
+    for (const version of versions)
+      control.add(new Option(version.name, version.id));
+    control.disabled = !versions.length;
+  } catch (error) {
+    if (sequence === documentationFilterSequence)
+      $("#documentation-feedback").textContent = error.message;
+  }
+});
+$("#documentation-version").addEventListener("change", async ({ target }) => {
+  const sequence = ++documentationFilterSequence;
+  documentationState.release = target.value;
+  documentationState.releaseKeys = null;
+  documentationState.releasePending = Boolean(target.value);
+  $("#documentation-feedback").textContent = target.value
+    ? "Loading all Jira release pages…"
+    : "";
+  renderIssues();
+  if (!target.value) return;
+  try {
+    const { members } = await draftRequest(
+      `/api/documentation/word-work/releases/${encodeURIComponent(target.value)}?all=1&project=${encodeURIComponent(documentationState.project)}`,
+    );
+    if (sequence !== documentationFilterSequence) return;
+    documentationState.releaseKeys = new Set(members.map(({ key }) => key));
+    $("#documentation-feedback").textContent = "";
+  } catch (error) {
+    if (sequence !== documentationFilterSequence) return;
+    target.value = "";
+    documentationState.release = "";
+    $("#documentation-feedback").textContent = error.message;
+  } finally {
+    if (sequence === documentationFilterSequence) {
+      documentationState.releasePending = false;
+      renderIssues();
+    }
+  }
+});
+$("#documentation-status").addEventListener("change", ({ target }) => {
+  documentationState.status = target.value;
   renderIssues();
 });
 $("#documentation-select-mode").addEventListener("click", () => {
@@ -3604,34 +3395,17 @@ $("#ticket-rows").addEventListener("click", (event) => {
   if (documentation)
     queueIssueForDocumentation(documentation.dataset.documentation);
 });
-$("#word-preview-close").addEventListener("click", () =>
-  $("#word-preview-dialog").close(),
+$("#word-preview-close").addEventListener("click", () => closeWordWork());
+$("#word-document-file").addEventListener("change", () =>
+  updateWordWorkSource(),
 );
-$("#word-document-file").addEventListener("change", updateLocalDraftSource);
-$("#word-draft-base").addEventListener("change", updateLocalDraftSource);
-$("#word-create-local-draft").addEventListener(
-  "click",
-  updateSelectedWordAutomatically,
+$("#word-draft-base").addEventListener("change", () => updateWordWorkSource());
+$("#word-create-local-draft").addEventListener("click", () =>
+  analyzeWordWork(false),
 );
 $("#word-preview-dialog").addEventListener("cancel", (event) => {
   if (documentationState.busy) event.preventDefault();
 });
-$("#word-batch-ticket").addEventListener("change", (event) =>
-  switchWordBatchTicket(event.target.value),
-);
-$("#word-section-heading").addEventListener("change", updateWordTargetOptions);
-$("#word-target-paragraph").addEventListener("change", updateWordTargetText);
-$("#word-mode-insert").addEventListener("change", () => {
-  state.wordChangeMode = "insert";
-  updateWordTargetOptions();
-});
-$("#word-mode-update").addEventListener("change", () => {
-  state.wordChangeMode = "update";
-  updateWordTargetOptions();
-});
-$("#word-paragraph").addEventListener("input", updateWordPreviewAvailability);
-$("#word-inspect").addEventListener("click", inspectWordDocument);
-$("#word-preview-download").addEventListener("click", downloadWordPreview);
 function switchQuickTab(name) {
   if (
     name === "ai" &&
@@ -3722,28 +3496,33 @@ $("#quick-review-date").addEventListener("change", async () => {
 });
 $("#quick-note-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const key = $("#jira-quick-key").textContent;
+  const input = $("#quick-note-body");
+  const save = $("#quick-note-save");
+  if (sideEditor.busy || save.disabled) return;
+  const key = sideEditor.key;
   const serial = jiraQuickViewSerial;
-  const body = $("#quick-note-body").value.trim();
+  const body = input.value.trim();
   if (!body) return;
-  $("#quick-note-save").disabled = true;
-  try {
-    await draftRequest(`/api/issues/${encodeURIComponent(key)}/notes`, "POST", {
-      body,
-    });
-    if (serial !== jiraQuickViewSerial) return;
-    $("#quick-note-body").value = "";
-    await clearPersonalDraft(key).catch((error) => {
-      $("#personal-draft-status").textContent = error.message;
-    });
-    await loadQuickNotes(key, serial);
-    await loadIssues();
-  } catch (error) {
-    if (serial === jiraQuickViewSerial)
-      $("#quick-action-feedback").textContent = error.message;
-  } finally {
-    $("#quick-note-save").disabled = false;
-  }
+  await sideAction(async () => {
+    input.disabled = save.disabled = true;
+    try {
+      await draftRequest(
+        `/api/issues/${encodeURIComponent(key)}/notes`,
+        "POST",
+        {
+          body,
+        },
+      );
+      input.value = "";
+      await clearPersonalDraft(key).catch((error) => {
+        $("#personal-draft-status").textContent = error.message;
+      });
+      await loadQuickNotes(key, serial);
+      await loadIssues();
+    } finally {
+      input.disabled = save.disabled = false;
+    }
+  });
 });
 $("#jira-quick-description")
   .closest("section")
@@ -3953,6 +3732,8 @@ function resetSideEditor(key) {
   resetPanelResources();
   resetTicketContext();
   $("#quick-comment-body").value = "";
+  $("#quick-note-body").disabled = true;
+  $("#quick-note-save").disabled = true;
   $("#quick-inline-edit").setAttribute("aria-pressed", "false");
   Object.assign(sideEditor, {
     inline: false,

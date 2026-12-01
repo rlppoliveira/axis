@@ -13,13 +13,33 @@ from docx.oxml.ns import qn
 from flask import jsonify, request, send_file, url_for
 from lxml import etree
 from werkzeug.utils import secure_filename
+from learning_memory import (
+    SCOPES,
+    active_version,
+    candidate_diffs,
+    conflict_with,
+    current_records,
+    details_for,
+    initialize as initialize_memory,
+    make_scope,
+    record_snapshot,
+    write_details,
+)
+from word_comparison import compare_structure
 
 
 CATEGORIES = {
     "functional": "Functional knowledge",
     "preference": "Documentation preference",
-    "analytical": "Analytical learning",
-    "example": "Approved example",
+    "placement": "Documentation placement",
+    "structure": "Document structure",
+    "terminology": "Terminology",
+    "writing": "Writing preferences",
+    "analytical": "Analytical guidance",
+    "example": "Approved examples",
+    "exception": "Document exceptions",
+    "aesthetic": "Aesthetic changes",
+    "uncertain": "Uncertain changes",
 }
 MAX_BLOCKS = 5000
 MAX_TEXT = 750_000
@@ -70,6 +90,7 @@ def initialize(db):
         );
         CREATE INDEX IF NOT EXISTS guide_learning_by_review ON guide_learning(review_id,approval_version);
     """)
+    initialize_memory(db)
 
 
 def remember_original(db, content_hash, content):
@@ -187,12 +208,19 @@ def compare(original, proposal, approved):
 def memory_for_ticket(db, issue_key):
     return db.execute(
         """
-        SELECT g.id,g.category,g.guidance,e.version,g.review_id,g.approval_version
+        SELECT g.id,g.category,g.guidance,e.version,g.review_id,g.approval_version,
+            d.details IS NOT NULL AS scoped,d.details
         FROM guide_learning g
         JOIN guide_learning_events e ON e.learning_id=g.id
         JOIN guide_word_reviews w ON w.id=g.review_id
         JOIN guide_impact_reports r ON r.id=w.report_id
+        LEFT JOIN guide_learning_details d ON d.learning_id=g.id
         WHERE r.issue_key=? AND e.state='validated'
+        AND g.category NOT IN ('aesthetic','uncertain')
+        AND NOT EXISTS (
+            SELECT 1 FROM guide_learning_details d WHERE d.learning_id=g.id
+            AND json_extract(d.details, '$.scope')!='jira'
+        )
         AND e.version=(SELECT MAX(version) FROM guide_learning_events WHERE learning_id=g.id)
         AND g.approval_version=(SELECT MAX(version) FROM guide_approvals WHERE review_id=w.id)
         ORDER BY e.occurred_at DESC, g.id LIMIT 5
@@ -202,12 +230,21 @@ def memory_for_ticket(db, issue_key):
 
 
 def register(app, svc):
-    from documentation_intelligence import open_guide
+    from documentation_intelligence import (
+        jira_source,
+        open_guide,
+        review_accessible,
+        review_access_keys,
+    )
+    from knowledge import get_scope, index_scope
+    from learning_memory import register as register_memory
+
+    register_memory(app, svc)
 
     root = "/api/issues/<issue_key>/documents/impact/<int:report_id>/word-review/<review_id>/learning"
 
     def review_for(db, issue_key, report_id, review_id):
-        return db.execute(
+        row = db.execute(
             """
             SELECT w.id,r.content_hash,r.filename AS original_filename
             FROM guide_word_reviews w JOIN guide_impact_reports r ON r.id=w.report_id
@@ -215,6 +252,7 @@ def register(app, svc):
         """,
             (issue_key, report_id, review_id),
         ).fetchone()
+        return row if row and review_accessible(db, svc, review_id) else None
 
     def versions_for(db, review_id):
         return db.execute(
@@ -226,28 +264,59 @@ def register(app, svc):
         ).fetchall()
 
     def learning_state(db, review_id, version):
-        rows = db.execute(
-            """
-            SELECT g.id,g.category,g.guidance,e.state,e.version,e.occurred_at
-            FROM guide_learning g JOIN guide_learning_events e ON e.learning_id=g.id
-            WHERE g.review_id=? AND g.approval_version=?
-            AND e.version=(SELECT MAX(version) FROM guide_learning_events WHERE learning_id=g.id)
-            ORDER BY e.occurred_at DESC, g.id
-        """,
-            (review_id, version),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        rows = current_records(
+            db, "g.review_id=? AND g.approval_version=?", (review_id, version), 5000
+        )
+        result = []
+        for row in rows:
+            history = db.execute(
+                """SELECT e.version,e.state,e.occurred_at,a.snapshot
+                   FROM guide_learning_events e LEFT JOIN guide_learning_audit a
+                   USING(learning_id,version) WHERE e.learning_id=? ORDER BY e.version DESC""",
+                (row["id"],),
+            ).fetchall()
+            result.append(
+                {
+                    **{
+                        key: row[key]
+                        for key in (
+                            "id",
+                            "category",
+                            "guidance",
+                            "state",
+                            "version",
+                            "occurred_at",
+                        )
+                    },
+                    **details_for(row),
+                    "history": [
+                        dict(event)
+                        | {
+                            "snapshot": json.loads(event["snapshot"])
+                            if event["snapshot"]
+                            else None
+                        }
+                        for event in history
+                    ],
+                }
+            )
+        return result
 
-    def add_candidate(db, review_id, version, category, guidance):
+    def decision_event(db, identifier, version, state):
+        db.execute(
+            "INSERT INTO guide_learning_events VALUES (?,?,?,?)",
+            (identifier, version, state, now()),
+        )
+        record_snapshot(db, identifier, version)
+
+    def add_candidate(db, review_id, version, category, guidance, details):
         identifier = secrets.token_hex(16)
         db.execute(
             "INSERT INTO guide_learning VALUES (?,?,?,?,?)",
             (identifier, review_id, version, category, guidance),
         )
-        db.execute(
-            "INSERT INTO guide_learning_events VALUES (?,1,'pending',?)",
-            (identifier, now()),
-        )
+        write_details(db, identifier, details)
+        decision_event(db, identifier, 1, "pending")
         return identifier
 
     def approved_record(db, args, version):
@@ -295,6 +364,7 @@ def register(app, svc):
                         "latestVersion": latest,
                         "approval": approval,
                         "categories": CATEGORIES,
+                        "scopes": SCOPES,
                         "originalAvailable": bool(original),
                         "originalUrl": url_for("download_original_guide", **args)
                         if original
@@ -338,11 +408,9 @@ def register(app, svc):
                 "SELECT content FROM guide_word_reviews WHERE id=?",
                 (args["review_id"],),
             ).fetchone()["content"]
-            comparison = compare(
-                visible_blocks(open_guide(baseline)),
-                visible_blocks(open_guide(proposal)),
-                visible_blocks(final_document),
-            )
+            documents = open_guide(baseline), open_guide(proposal), final_document
+            comparison = compare(*(visible_blocks(doc) for doc in documents))
+            comparison["structure"] = compare_structure(*documents)
             comparison["hashes"] = {
                 "original": review["content_hash"],
                 "proposal": digest(proposal),
@@ -381,19 +449,37 @@ def register(app, svc):
                     now(),
                 ),
             )
-            if comparison["proposalToApproved"]["count"]:
-                change = comparison["proposalToApproved"]["changes"][0]
-                before = " / ".join(change["before"])[:550]
-                after = " / ".join(change["after"])[:550]
-                add_candidate(
-                    db,
-                    review_id,
-                    version,
-                    "example",
-                    f"Proposed: {before or '(empty)'}\nApproved: {after or '(removed)'}"[
-                        :1200
-                    ],
+            previous = current_records(
+                db,
+                "g.review_id=? AND g.approval_version<? AND e.state IN ('pending','validated')",
+                (review_id, version),
+                5000,
+            )
+            for item in previous:
+                decision_event(db, item["id"], item["version"] + 1, "superseded")
+                db.execute(
+                    "DELETE FROM knowledge_entries WHERE scope=? AND source_id=?",
+                    (index_scope(svc), f"learning:{item['id']}"),
                 )
+            seen = set()
+            for category, guidance, change in candidate_diffs(
+                comparison["structure"]["proposalToApproved"]
+            ):
+                if (category, guidance) in seen:
+                    continue
+                seen.add((category, guidance))
+                default = (
+                    "document" if category in {"placement", "structure"} else "jira"
+                )
+                details = make_scope(
+                    db, review_id, args["issue_key"], {"scope": default}
+                )
+                details["provenance"] = {
+                    "method": "Word comparison V2/V3",
+                    "change": change,
+                    "hashes": comparison["hashes"],
+                }
+                add_candidate(db, review_id, version, category, guidance, details)
         return jsonify({"approval": approved_record(db, args, version)}), 201
 
     @app.post(root + "/candidates")
@@ -407,10 +493,19 @@ def register(app, svc):
             return jsonify({"error": "Choose a valid approved version."}), 400
         db = svc["get_db"]()
         try:
+            if not review_for(db, issue_key, report_id, review_id):
+                return jsonify({"error": "Word review not found."}), 404
+            try:
+                _, project = get_scope(svc, issue_key, "project")
+                evidence = verified_learning_evidence(db, review_id, issue_key, data)
+            except PermissionError as error:
+                return jsonify({"error": str(error)}), 403
+            except RuntimeError:
+                return jsonify({"error": "Jira evidence could not be verified."}), 503
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                if not review_for(db, issue_key, report_id, review_id):
-                    return jsonify({"error": "Word review not found."}), 404
                 versions = versions_for(db, review_id)
                 version = data["approvalVersion"]
                 if not versions or versions[0]["version"] != version:
@@ -420,53 +515,151 @@ def register(app, svc):
                         }
                     ), 409
                 if candidate_id is None:
-                    category, guidance = data.get("category"), data.get("guidance")
-                    if (
-                        not isinstance(category, str)
-                        or category not in CATEGORIES
-                        or not isinstance(guidance, str)
-                        or not 0 < len(guidance.strip()) <= 1200
-                    ):
-                        return jsonify(
-                            {
-                                "error": "Choose a category and enter up to 1,200 characters."
-                            }
-                        ), 400
-                    add_candidate(db, review_id, version, category, guidance.strip())
-                else:
-                    existing = next(
-                        (
-                            item
-                            for item in learning_state(db, review_id, version)
-                            if item["id"] == candidate_id
-                        ),
-                        None,
-                    )
-                    if not existing:
-                        return jsonify({"error": "Learning candidate not found."}), 404
-                    if (
-                        type(data.get("version")) is not int
-                        or existing["version"] != data["version"]
-                    ):
-                        return jsonify(
-                            {"error": "The candidate changed. Reload the review."}
-                        ), 409
-                    transitions = {
-                        "pending": ("validated", "rejected"),
-                        "validated": ("revoked",),
-                        "rejected": ("validated",),
-                        "revoked": ("validated",),
+                    try:
+                        category, guidance = learning_text(data)
+                        details = make_scope(db, review_id, issue_key, data)
+                    except ValueError as error:
+                        return jsonify({"error": str(error)}), 400
+                    details["provenance"] = {
+                        "method": "Reviewer entry",
+                        "approvedHash": versions[0]["final_hash"],
                     }
-                    state = data.get("state")
-                    if state not in transitions[existing["state"]]:
-                        return jsonify({"error": "Invalid learning decision."}), 400
-                    db.execute(
-                        "INSERT INTO guide_learning_events VALUES (?,?,?,?)",
-                        (candidate_id, existing["version"] + 1, state, now()),
+                    add_candidate(db, review_id, version, category, guidance, details)
+                else:
+                    failure = update_candidate(
+                        db,
+                        project,
+                        issue_key,
+                        review_id,
+                        version,
+                        candidate_id,
+                        data,
+                        evidence,
                     )
+                    if failure:
+                        return failure
             return jsonify({"candidates": learning_state(db, review_id, version)})
         finally:
             db.close()
+
+    def learning_text(data):
+        category, guidance = data.get("category"), data.get("guidance")
+        if (
+            not isinstance(category, str)
+            or category not in CATEGORIES
+            or not isinstance(guidance, str)
+            or not 0 < len(guidance.strip()) <= 1200
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", guidance)
+        ):
+            raise ValueError("Choose a category and enter up to 1,200 characters.")
+        return category, guidance.strip()
+
+    def verified_learning_evidence(db, review_id, issue_key, data):
+        if data.get("state") != "validated":
+            return None
+        quote = data.get("evidenceQuote", "")
+        key = data.get("evidenceIssue", "") or issue_key
+        if not isinstance(quote, str) or len(quote) > 700 or not isinstance(key, str):
+            raise ValueError(
+                "Enter an exact Jira evidence quotation of up to 700 characters."
+            )
+        if quote.strip():
+            if key not in review_access_keys(db, review_id, include_anchor=True):
+                raise PermissionError("Choose a Jira in the authorized review lineage.")
+            source = jira_source(svc, key)
+            excerpt = quote.strip()
+            if not source["updated"]:
+                raise ValueError(
+                    "The Jira quotation has no verifiable source version. Use explicit functional confirmation."
+                )
+            if not any(
+                excerpt in item["text"]
+                for item in source["evidence"]
+                if item["id"] != "summary"
+            ):
+                raise ValueError(
+                    "The quotation was not found in the current Jira description or acceptance criteria."
+                )
+            return {
+                "method": "Jira quotation",
+                "issueKey": key,
+                "quote": excerpt,
+                "updated": source["updated"],
+            }
+        if data.get("functionalConfirmation") is True:
+            return {"method": "Explicit functional confirmation", "issueKey": issue_key}
+        return None
+
+    def update_candidate(
+        db, project, issue_key, review_id, approval_version, identifier, data, evidence
+    ):
+        rows = current_records(
+            db,
+            "g.review_id=? AND g.approval_version=? AND g.id=?",
+            (review_id, approval_version, identifier),
+            1,
+        )
+        if not rows:
+            return jsonify({"error": "Learning candidate not found."}), 404
+        row = rows[0]
+        if type(data.get("version")) is not int or row["version"] != data["version"]:
+            return jsonify({"error": "The candidate changed. Reload the review."}), 409
+        details = details_for(row)
+        if any(key in data for key in ("category", "guidance", "scope", "scopeValue")):
+            if "state" in data or row["state"] == "superseded":
+                return jsonify({"error": "Save edits for separate validation."}), 400
+            try:
+                category, guidance = learning_text(dict(row) | data)
+                scope = make_scope(db, review_id, issue_key, details | data)
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
+            details |= scope
+            details.pop("functionalEvidence", None)
+            if not db.execute(
+                "SELECT 1 FROM guide_learning_audit WHERE learning_id=? AND version=?",
+                (identifier, row["version"]),
+            ).fetchone():
+                record_snapshot(db, identifier, row["version"])
+            write_details(db, identifier, details)
+            db.execute(
+                "UPDATE guide_learning SET category=?,guidance=? WHERE id=?",
+                (category, guidance, identifier),
+            )
+            state = "pending"
+        else:
+            actions = {
+                "pending": {"validated", "rejected", "superseded"},
+                "validated": {"revoked", "superseded"},
+                "rejected": {"validated", "superseded"},
+                "revoked": {"validated", "superseded"},
+                "superseded": set(),
+            }
+            state = data.get("state")
+            if not isinstance(state, str) or state not in actions[row["state"]]:
+                return jsonify({"error": "Invalid learning decision."}), 400
+            if state == "validated":
+                if row["category"] == "uncertain":
+                    return jsonify(
+                        {
+                            "error": "Resolve the uncertainty and reclassify before validating."
+                        }
+                    ), 400
+                if row["category"] == "functional":
+                    if evidence is None:
+                        return jsonify(
+                            {
+                                "error": "Functional learning requires an exact Jira quotation or explicit functional confirmation."
+                            }
+                        ), 400
+                    details["functionalEvidence"] = evidence
+                if conflict := conflict_with(db, row, details):
+                    return jsonify({"error": conflict}), 409
+                write_details(db, identifier, details)
+        decision_event(db, identifier, row["version"] + 1, state)
+        active_version(
+            db, svc, current_records(db, "g.id=?", (identifier,), 1)[0], project
+        )
+        return None
 
     @app.get(root + "/original")
     @app.get(root + "/approved/<int:version>", endpoint="download_approved_guide")

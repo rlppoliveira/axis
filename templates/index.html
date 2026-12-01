@@ -430,14 +430,65 @@
           </button>
         </nav>
 
+        <section
+          id="documentation-drafts-panel"
+          class="documentation-drafts-panel"
+          hidden
+          aria-labelledby="documentation-drafts-title"
+        >
+          <h3 id="documentation-drafts-title" class="sr-only">Guide drafts</h3>
+          <ul
+            id="documentation-drafts-list"
+            class="documentation-drafts-list"
+          ></ul>
+        </section>
         <div id="documentation-toolbar" class="documentation-toolbar" hidden>
-          <button
-            id="documentation-select-mode"
-            class="history-button"
-            type="button"
+          <div class="documentation-toolbar-actions">
+            <button
+              id="documentation-select-mode"
+              class="history-button documentation-select-mode"
+              type="button"
+              aria-expanded="false"
+              aria-controls="documentation-select-heading"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="3" />
+                <path d="m8 12 3 3 5-6" />
+              </svg>
+              <span>Update User Guide</span>
+            </button>
+            <button
+              id="documentation-audit"
+              class="history-button"
+              type="button"
+            >
+              Audit Documentation
+            </button>
+          </div>
+          <div
+            class="documentation-filters"
+            role="group"
+            aria-label="Documentation ticket filters"
           >
-            Select for documentation
-          </button>
+            <label for="documentation-project">
+              <span>Project</span>
+              <select id="documentation-project" class="text-input">
+                <option value="">All projects</option>
+              </select>
+            </label>
+            <label for="documentation-version">
+              <span>Release</span>
+              <select id="documentation-version" class="text-input" disabled>
+                <option value="">All releases</option>
+              </select>
+            </label>
+            <label for="documentation-status">
+              <span>Status</span>
+              <select id="documentation-status" class="text-input">
+                <option value="">All statuses</option>
+              </select>
+            </label>
+          </div>
           <div hidden>
             <button id="documentation-exclude" type="button" disabled>
               Exclude</button
@@ -453,18 +504,6 @@
             role="status"
           ></p>
         </div>
-        <section
-          id="documentation-drafts-panel"
-          class="documentation-drafts-panel"
-          hidden
-          aria-labelledby="documentation-drafts-title"
-        >
-          <h3 id="documentation-drafts-title" class="sr-only">Guide drafts</h3>
-          <ul
-            id="documentation-drafts-list"
-            class="documentation-drafts-list"
-          ></ul>
-        </section>
         <div class="table-wrap">
           <table>
             <thead>
@@ -478,8 +517,8 @@
                   <input
                     id="documentation-select-all"
                     type="checkbox"
-                    aria-label="Select all visible documentation tickets"
-                    title="Select all visible tickets"
+                    aria-label="Select all eligible tickets matching the filters"
+                    title="Select all eligible tickets matching the filters"
                   />
                 </th>
                 <th scope="col">TICKET</th>
@@ -513,9 +552,7 @@
             >
             <p id="documentation-selection-keys"></p>
             <p id="documentation-selection-guide"></p>
-            <p id="documentation-selection-error" role="status" hidden>
-              This batch exceeds the 5-Jira limit.
-            </p>
+            <p id="documentation-selection-error" role="status" hidden></p>
           </div>
           <div class="documentation-selection-actions">
             <button
@@ -530,10 +567,26 @@
               type="button"
               disabled
             >
-              Create draft
+              Review selection
             </button>
           </div>
         </div>
+        <section id="documentation-reviews" class="overview-disclosure" hidden>
+          <h3>Review Queue</h3>
+          <button
+            id="documentation-resume-run"
+            class="history-button"
+            type="button"
+            hidden
+          >
+            Open last batch analysis
+          </button>
+          <div id="documentation-review-queue"></div>
+          <details id="documentation-word-history" class="overview-disclosure">
+            <summary>Version History</summary>
+            <div id="documentation-version-history-list"></div>
+          </details>
+        </section>
       </section>
 
       <footer>
@@ -753,6 +806,13 @@
         </section>
         <section data-quick-panel="documentation" hidden>
           <h3>Documentation</h3>
+          <button
+            id="ticket-update-user-guide"
+            class="history-button"
+            type="button"
+          >
+            Update User Guide
+          </button>
           <p class="panel-hint">
             Word and Confluence references associated with this ticket.
           </p>
@@ -1369,11 +1429,12 @@
       <form method="dialog" class="dialog-header">
         <div class="dialog-title-group">
           <p class="eyebrow" id="word-preview-key">DOCUMENTATION</p>
-          <h2 id="word-preview-title">Create local documentation draft</h2>
+          <h2 id="word-preview-title">Update User Guide</h2>
         </div>
         <button
           id="word-preview-close"
           class="icon-button"
+          type="button"
           value="close"
           aria-label="Close automatic Word update"
         >
@@ -1382,116 +1443,74 @@
       </form>
       <div class="dialog-body">
         <p id="word-draft-selected" class="draft-feedback"></p>
-        <label class="field-label" for="word-draft-base">Guide</label>
-        <select id="word-draft-base" class="text-input"></select>
-        <div id="word-batch-fields" hidden>
-          <label class="field-label" for="word-batch-ticket"
-            >Ticket in batch</label
-          ><select id="word-batch-ticket" class="text-input"></select>
-          <p id="word-batch-progress" class="draft-feedback" role="status"></p>
-        </div>
-        <section
-          class="word-jira-source"
-          aria-labelledby="word-jira-source-heading"
-          hidden
-        >
-          <h3 id="word-jira-source-heading">Jira source</h3>
-          <p id="word-jira-summary"></p>
-          <div id="word-jira-description" class="jira-text">
-            Loading Jira description…
+        <div id="word-work-source">
+          <div id="word-audit-controls" hidden>
+            <label class="field-label" for="word-audit-issues"
+              >Jira keys for the evidence check</label
+            >
+            <input
+              id="word-audit-issues"
+              class="text-input"
+              maxlength="400"
+              placeholder="ORBIT-102, ORBIT-103"
+            />
+            <p class="panel-hint">
+              The audit checks the guide structure and compares its text with
+              the selected tickets.
+            </p>
           </div>
-          <p id="word-source-feedback" class="draft-feedback" role="status"></p>
-        </section>
-        <div id="word-upload-source">
-          <label class="field-label" for="word-document-file"
-            >Source Word document (.docx)</label
-          >
-          <input
-            id="word-document-file"
-            class="text-input word-document-file"
-            type="file"
-            accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-          />
-        </div>
-        <div hidden>
+          <label class="field-label" for="word-draft-base">Guide</label>
+          <select id="word-draft-base" class="text-input"></select>
+          <div id="word-upload-source">
+            <label class="field-label" for="word-document-file"
+              >Source Word document (.docx)</label
+            >
+            <input
+              id="word-document-file"
+              class="text-input word-document-file"
+              type="file"
+              accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            />
+          </div>
+          <details id="word-learning-profile" class="overview-disclosure">
+            <summary>Learning scope labels (optional)</summary>
+            <label
+              >Product<input
+                class="text-input"
+                data-learning-profile="product"
+                maxlength="100"
+            /></label>
+            <label
+              >Business area<input
+                class="text-input"
+                data-learning-profile="area"
+                maxlength="100"
+            /></label>
+            <label
+              >Document type<input
+                class="text-input"
+                data-learning-profile="document_type"
+                maxlength="100"
+            /></label>
+          </details>
           <div class="dialog-actions">
             <button
-              id="word-inspect"
+              id="word-work-manual"
               class="history-button"
               type="button"
               disabled
             >
-              Read document headings
+              Prepare manual changes
+            </button>
+            <button
+              id="word-create-local-draft"
+              class="save-button"
+              type="button"
+              disabled
+            >
+              Analyze and propose changes
             </button>
           </div>
-          <fieldset class="word-mode-fieldset">
-            <legend class="field-label">Change type</legend>
-            <div
-              class="word-mode-control"
-              role="radiogroup"
-              aria-label="Word change type"
-            >
-              <label
-                ><input
-                  id="word-mode-insert"
-                  name="word-change-mode"
-                  type="radio"
-                  value="insert"
-                  checked
-                />Insert</label
-              >
-              <label
-                ><input
-                  id="word-mode-update"
-                  name="word-change-mode"
-                  type="radio"
-                  value="update"
-                  disabled
-                />Update</label
-              >
-            </div>
-          </fieldset>
-          <label class="field-label" for="word-section-heading"
-            >Section heading</label
-          >
-          <select id="word-section-heading" class="text-input" disabled>
-            <option value="">Choose a document first</option>
-          </select>
-          <label
-            id="word-target-label"
-            class="field-label"
-            for="word-target-paragraph"
-            hidden
-            >Paragraph to update</label
-          >
-          <select
-            id="word-target-paragraph"
-            class="text-input"
-            hidden
-            disabled
-          ></select>
-          <label
-            id="word-paragraph-label"
-            class="field-label"
-            for="word-paragraph"
-            >Paragraph to add</label
-          >
-          <textarea
-            id="word-paragraph"
-            class="text-input notes-input"
-            rows="5"
-            maxlength="4000"
-            placeholder="Enter one paragraph"
-            disabled
-          ></textarea>
-          <button
-            id="word-preview-download"
-            class="save-button"
-            type="button"
-            disabled
-          >
-            Download tracked review copy
-          </button>
         </div>
         <p
           id="word-preview-feedback"
@@ -1499,16 +1518,12 @@
           role="status"
           aria-live="polite"
         ></p>
-        <div class="dialog-actions">
-          <button
-            id="word-create-local-draft"
-            class="save-button"
-            type="button"
-            disabled
-          >
-            Create draft
-          </button>
-        </div>
+        <div id="word-work-result"></div>
+        <div id="word-batch-progress" hidden></div>
+        <details id="word-work-history" class="overview-disclosure">
+          <summary>Word review history</summary>
+          <div id="word-work-history-list"></div>
+        </details>
       </div>
     </dialog>
   </body>

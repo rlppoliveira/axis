@@ -4,7 +4,7 @@ import json
 import re
 import secrets
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 
@@ -13,6 +13,7 @@ OLLAMA_TAGS = "http://127.0.0.1:11434/api/tags"
 DIRECT = {"http": "", "https": "", "all": ""}
 OUTPUT_TOKENS = 2200
 MAX_CONTEXT = 65536
+TASK_TIMEOUT = 90
 
 
 def initialize(db):
@@ -37,6 +38,36 @@ class Model:
 
 class RoutingError(RuntimeError):
     pass
+
+
+def cached_response(get_db, key, hours):
+    if not hours:
+        return None
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT response,created_at FROM intelligence_cache WHERE cache_key=?",
+            (key,),
+        ).fetchone()
+    finally:
+        db.close()
+    if row and datetime.fromisoformat(row["created_at"]) > (
+        datetime.now(timezone.utc) - timedelta(hours=hours)
+    ):
+        return json.loads(row["response"])
+    return None
+
+
+def store_response(db, key, response, hours):
+    now = datetime.now(timezone.utc)
+    db.execute(
+        "DELETE FROM intelligence_cache WHERE created_at < ?",
+        ((now - timedelta(hours=hours)).isoformat(),),
+    )
+    db.execute(
+        "INSERT INTO intelligence_cache VALUES(?,?,?) ON CONFLICT(cache_key) DO UPDATE SET response=excluded.response,created_at=excluded.created_at",
+        (key, json.dumps(response), now.isoformat()),
+    )
 
 
 class Router:
@@ -80,9 +111,9 @@ class Router:
             models = {default: Model(default)}
         return list(models.values()), retries
 
-    def installed(self):
+    def installed(self, timeout=4):
         response = self.transport.get(
-            OLLAMA_TAGS, timeout=4, allow_redirects=False, proxies=DIRECT
+            OLLAMA_TAGS, timeout=timeout, allow_redirects=False, proxies=DIRECT
         )
         response.raise_for_status()
         if response.status_code != 200:
@@ -170,9 +201,18 @@ class Router:
         *,
         advanced=False,
         output_tokens=OUTPUT_TOKENS,
+        deadline=None,
     ):
         if provider != "ollama-local":
             raise RoutingError("This provider is not authorized in Local Only mode.")
+        try:
+            task_timeout = int(
+                self.environ.get("AXIS_AI_TASK_SECONDS", str(TASK_TIMEOUT))
+            )
+            if not 1 <= task_timeout <= 300:
+                raise ValueError
+        except ValueError as error:
+            raise RoutingError("Invalid local AI task time limit.") from error
         models, retries = self.policy(preferred)
         models.sort(
             key=lambda model: model.tier != ("advanced" if advanced else "standard")
@@ -184,6 +224,22 @@ class Router:
         ]
         task_id = secrets.token_hex(16)
         started = monotonic()
+        cutoff = started + task_timeout
+        if deadline is not None:
+            cutoff = min(deadline, cutoff)
+        if cutoff <= started:
+            self.record(
+                task_id,
+                task,
+                "local",
+                "",
+                "workflow_budget",
+                0,
+                started,
+                "rejected",
+                estimate,
+            )
+            raise RoutingError("The documentation workflow reached its AI time limit.")
         if not candidates:
             self.record(
                 task_id,
@@ -200,7 +256,11 @@ class Router:
                 "The selected context exceeds the local model budget. Select fewer sources."
             )
         try:
-            installed = self.installed()
+            installed = (
+                self.installed()
+                if cutoff - started >= 4
+                else self.installed(timeout=cutoff - started)
+            )
         except (
             self.transport.RequestException,
             ValueError,
@@ -227,6 +287,19 @@ class Router:
         if preferred != "auto":
             reason = "model_override"
         for model in candidates:
+            if monotonic() >= cutoff:
+                self.record(
+                    task_id,
+                    task,
+                    "local",
+                    "",
+                    "time_budget",
+                    0,
+                    started,
+                    "rejected",
+                    estimate,
+                )
+                raise RoutingError("The local AI execution reached its time limit.")
             result = cached(model)
             if result is not None:
                 try:
@@ -251,8 +324,9 @@ class Router:
         )
         for attempt in range(retries + 1):
             start = monotonic()
-            remaining = 90 - (start - started)
+            remaining = cutoff - start
             if remaining <= 0:
+                failure = "The local AI execution reached its time limit."
                 break
             model = candidates[min(attempt, len(candidates) - 1)]
             attempt_reason = (

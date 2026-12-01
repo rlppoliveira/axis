@@ -81,6 +81,9 @@ def initialize(db):
             findings TEXT NOT NULL, PRIMARY KEY(scope,issue_key)
         );
     """)
+    from knowledge_sources import initialize as initialize_sources
+
+    initialize_sources(db)
 
 
 def clock():
@@ -93,6 +96,10 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def index_scope(svc):
+    return digest(["demo" if svc["DEMO_MODE"] else "jira", svc["SITE_URL"]])
 
 
 def entry(db, scope, source_id, key, project, kind, title, body, version, metadata):
@@ -369,6 +376,7 @@ def local_sources(
                 },
             )
         for item in guidance:
+            details = json.loads(item["details"]) if item["details"] else {}
             save(
                 f"guidance:{item['id']}",
                 "Validated Word guidance",
@@ -379,10 +387,14 @@ def local_sources(
                     "reviewId": item["review_id"],
                     "approvalVersion": item["approval_version"],
                     "learningVersion": item["version"],
+                    "scoped": bool(item["scoped"]),
+                    "functionalEvidence": details.get("functionalEvidence"),
                 },
             )
         stale = db.execute(
-            "SELECT source_id FROM knowledge_entries WHERE scope=? AND issue_key=? AND kind!='Historical Jira'",
+            """SELECT source_id FROM knowledge_entries WHERE scope=? AND issue_key=?
+               AND kind!='Historical Jira' AND source_id NOT LIKE 'source:%'
+               AND source_id NOT LIKE 'learning:%'""",
             (scope, key),
         )
         db.executemany(
@@ -402,55 +414,362 @@ def local_sources(
         )
 
 
-def search(db, scope, key, project, tokens):
+def fts_expression(tokens):
     words = sorted(tokens, key=lambda word: (-len(word), word))[:18]
-    if not words:
+    return " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
+
+
+def search(db, scope, key, project, tokens, *, include_sources=False):
+    expression = fts_expression(tokens)
+    if not expression:
         return []
-    expression = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
     return db.execute(
         """
         SELECT k.*, snippet(knowledge_search,1,'','',' … ',40) AS excerpt
         FROM knowledge_search JOIN knowledge_entries k ON k.id=knowledge_search.rowid
         WHERE knowledge_search MATCH ? AND k.scope=? AND k.project=?
-        AND (k.issue_key=? OR k.kind='Historical Jira')
+        AND k.source_id NOT LIKE 'learning:%'
+        AND (k.issue_key=? OR k.kind='Historical Jira' OR (? AND k.source_id LIKE 'source:%'))
         ORDER BY bm25(knowledge_search,4.0,1.0), k.id LIMIT 40
     """,
-        (expression, scope, project, key),
+        (expression, scope, project, key, include_sources),
     ).fetchall()
+
+
+def get_issue(svc, key, fields):
+    issue = svc["jira_api_get"](
+        f"issue/{quote(key)}", {"fields": fields, "updateHistory": "false"}
+    )
+    if not isinstance(issue.get("fields"), dict):
+        raise RuntimeError("Jira did not provide issue data.")
+    return {**issue, "key": key}
+
+
+def project_of(issue):
+    return ((issue.get("fields") or {}).get("project") or {}).get("key", "")
+
+
+def get_scope(svc, issue_key, fields):
+    issue = get_issue(svc, issue_key, fields)
+    project = project_of(issue)
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", project):
+        raise RuntimeError("The Jira project is unavailable.")
+    preferences = svc["workspace_preferences"]()
+    if preferences and any(
+        item["key"] == project and item["mode"] == "excluded"
+        for item in preferences["projects"]
+    ):
+        raise PermissionError("This project is excluded in Workspace settings.")
+    return issue, project
+
+
+def verified_results(
+    rows,
+    issue_key,
+    issue,
+    project,
+    validated_guidance,
+    svc,
+    db,
+    *,
+    limit=8,
+    document_hash=None,
+):
+    from documentation_intelligence import review_access_keys
+
+    results = []
+    checked = {issue_key: issue} if issue else {}
+    sections_seen = set()
+    counted = {}
+    stale = False
+
+    def current(key):
+        if key not in checked:
+            if len(checked) >= 13:
+                return None
+            try:
+                checked[key] = get_issue(svc, key, "project,updated")
+            except RuntimeError:
+                checked[key] = None
+        return checked[key]
+
+    for row in rows:
+        key = row["issue_key"]
+        metadata = json.loads(row["metadata"])
+        scoped = row["source_id"].startswith("learning:")
+        if document_hash is not None and (
+            metadata.get("documentHash") == document_hash
+            or (key == issue_key and row["kind"] == "Historical Jira")
+            or (row["source_id"].startswith("guidance:") and metadata.get("scoped"))
+        ):
+            continue
+        live = current(key)
+        if not live or project_of(live) != (row["project"] if scoped else project):
+            continue
+        if row["kind"] == "Historical Jira" and metadata["updated"] != live[
+            "fields"
+        ].get("updated"):
+            stale = True
+            continue
+        if (
+            row["kind"] == "Validated Word guidance"
+            and not scoped
+            and (
+                validated_guidance.get(row["source_id"]) != metadata["learningVersion"]
+            )
+        ):
+            continue
+        access_keys = {key}
+        if metadata.get("reviewId"):
+            access_keys |= review_access_keys(
+                db, metadata["reviewId"], include_anchor=True
+            )
+            if not all(current(access_key) for access_key in sorted(access_keys)):
+                continue
+        functional = metadata.get("functionalEvidence") or {}
+        if functional.get("method") == "Jira quotation":
+            access_keys.add(functional["issueKey"])
+            record = current(functional["issueKey"])
+            if not record or record["fields"].get("updated") != functional.get(
+                "updated"
+            ):
+                continue
+        group = (
+            metadata.get("catalogId")
+            or metadata.get("reviewId")
+            or metadata.get("documentHash")
+        )
+        historical = row["kind"] == "Historical Jira"
+        if scoped:
+            group = "scoped-learning"
+        elif historical:
+            group = "jira-history"
+        if (
+            document_hash is not None
+            and group
+            and counted.get(group, 0) >= (3 if historical or scoped else 2)
+        ):
+            continue
+        if metadata.get("sectionId"):
+            section = (
+                metadata.get("reviewId") or metadata.get("reportId"),
+                metadata["sectionId"],
+            )
+            if section in sections_seen:
+                continue
+            sections_seen.add(section)
+        # Related issue keys from a cached Jira payload have not had their own
+        # access verified. Keep indexed links for internal provenance only.
+        metadata.pop("links", None)
+        value = {
+            "sourceId": row["source_id"],
+            "sourceVersion": row["version"],
+            "issueKey": key,
+            "kind": row["kind"],
+            "title": row["title"],
+            "excerpt": row["excerpt"] or row["body"][:400],
+            "evidence": metadata,
+            "relationship": metadata.get("relationship")
+            or (
+                "Current Jira evidence"
+                if row["kind"] == "Historical Jira" and key == issue_key
+                else "Possible reuse · terminology match"
+            ),
+        }
+        if document_hash is not None:
+            value["accessKeys"] = sorted(access_keys)
+        results.append(value)
+        if group:
+            counted[group] = counted.get(group, 0) + 1
+        if len(results) == limit:
+            break
+    return results, stale
+
+
+def refresh_ticket_index(db, svc, key, project):
+    from documentation_intelligence import open_guide, structure_of
+    from documentation_learning import memory_for_ticket
+
+    scope = index_scope(svc)
+    local_sources(
+        db,
+        scope,
+        key,
+        project,
+        open_guide,
+        structure_of,
+        svc["word_paragraph_is_replaceable"],
+        memory_for_ticket,
+    )
+    return {
+        f"guidance:{row['id']}": row["version"] for row in memory_for_ticket(db, key)
+    }
+
+
+def retrieve_documentation(
+    db,
+    svc,
+    key,
+    objective,
+    document_hash="",
+    *,
+    document_lineage="",
+    learning_labels=None,
+):
+    from learning_memory import scoped_matches
+    from proposal_quality import guide_source_text
+
+    issue, project = get_scope(svc, key, "project,updated,parent,subtasks,issuelinks")
+    terms = svc["documentation_text_tokens"](guide_source_text(objective))
+    guidance = refresh_ticket_index(db, svc, key, project)
+    scope = index_scope(svc)
+    rows = search(db, scope, key, project, terms, include_sources=True)
+    preferences = svc["workspace_preferences"]() or {}
+    excluded = {
+        entry["key"]
+        for entry in preferences.get("projects", [])
+        if entry["mode"] == "excluded"
+    }
+    learning = [
+        row
+        for row in scoped_matches(
+            db,
+            svc,
+            key,
+            project,
+            terms,
+            document_lineage or document_hash,
+            learning_labels or {},
+        )
+        if row["project"] not in excluded
+    ][:6]
+    linked = {
+        link["key"]: link["type"]
+        for link in jira_snapshot(issue, project, svc["jira_description_text"], "")[3][
+            "links"
+        ][:8]
+    }
+    ranked = {row["source_id"] for row in rows[:4]}
+    related = []
+    for related_key in linked:
+        row = db.execute(
+            """SELECT k.*, substr(body,1,400) AS excerpt FROM knowledge_entries k
+               WHERE scope=? AND project=? AND source_id=? AND kind='Historical Jira'""",
+            (scope, project, f"jira:{related_key}"),
+        ).fetchone()
+        if row and row["source_id"] not in ranked:
+            related.append(row)
+            ranked.add(row["source_id"])
+    ordered = [
+        *learning,
+        *rows[:4],
+        *related,
+        *(row for row in rows[4:] if row["source_id"] not in ranked),
+    ]
+    results, stale = verified_results(
+        ordered,
+        key,
+        issue,
+        project,
+        guidance,
+        svc,
+        db,
+        limit=6,
+        document_hash=document_hash,
+    )
+    for item in results:
+        if item["kind"] == "Historical Jira" and (
+            relation := linked.get(item["issueKey"])
+        ):
+            item["relationship"] = relation
+    sync = db.execute(
+        "SELECT complete FROM knowledge_sync WHERE scope=? AND project=?",
+        (scope, project),
+    ).fetchone()
+    return {
+        "results": results,
+        "historyImported": bool(sync),
+        "moreHistory": bool(sync and not sync["complete"]),
+        "staleHistory": stale,
+    }
+
+
+def checked_plan_knowledge(db, svc, plan_id, *, current=False):
+    rows = db.execute(
+        "SELECT * FROM guide_plan_knowledge WHERE plan_id=?", (plan_id,)
+    ).fetchall()
+    if not rows:
+        return True
+    scope = index_scope(svc)
+    checked = {}
+    try:
+        for row in rows:
+            for key in json.loads(row["access_keys"]):
+                if key not in checked:
+                    checked[key] = get_issue(svc, key, "project,updated")
+        if not current:
+            return True
+        for key in {row["issue_key"] for row in rows}:
+            if key not in checked:
+                checked[key] = get_issue(svc, key, "project,updated")
+            refresh_ticket_index(db, svc, key, project_of(checked[key]))
+        for row in rows:
+            entry = db.execute(
+                """SELECT issue_key,project,kind,metadata FROM knowledge_entries
+                   WHERE scope=? AND source_id=? AND version=?""",
+                (scope, row["source_id"], row["source_version"]),
+            ).fetchone()
+            if not entry:
+                return False
+            scoped = row["source_id"].startswith("learning:")
+            if project_of(checked[entry["issue_key"]]) != entry["project"] or (
+                not scoped and project_of(checked[row["issue_key"]]) != entry["project"]
+            ):
+                return False
+            metadata = json.loads(entry["metadata"])
+            if entry["kind"] == "Historical Jira" and json.loads(entry["metadata"])[
+                "updated"
+            ] != (checked[entry["issue_key"]]["fields"].get("updated")):
+                return False
+            functional = metadata.get("functionalEvidence") or {}
+            if functional.get("method") == "Jira quotation" and checked[
+                functional["issueKey"]
+            ]["fields"].get("updated") != functional.get("updated"):
+                return False
+    except RuntimeError:
+        return False
+    return True
+
+
+def plan_knowledge_versions_present(db, svc, plan_id):
+    return not db.execute(
+        """SELECT 1 FROM guide_plan_knowledge k WHERE k.plan_id=?
+           AND NOT EXISTS (
+               SELECT 1 FROM knowledge_entries e
+               WHERE e.scope=? AND e.source_id=k.source_id AND e.version=k.source_version
+           ) LIMIT 1""",
+        (plan_id, index_scope(svc)),
+    ).fetchone()
 
 
 def register(app, svc):
     from documentation_intelligence import open_guide, structure_of
     from documentation_learning import memory_for_ticket
+    from knowledge_sources import register as register_sources
 
-    scope = digest(["demo" if svc["DEMO_MODE"] else "jira", svc["SITE_URL"]])
+    register_sources(app, svc)
+
+    scope = index_scope(svc)
+
+    def verify(rows, issue_key, issue, project, guidance):
+        db = svc["get_db"]()
+        try:
+            return verified_results(rows, issue_key, issue, project, guidance, svc, db)
+        finally:
+            db.close()
 
     def guard(issue_key):
         return svc["require_issue_key"](issue_key) or svc["require_local_csrf"]()
-
-    def get_issue(key, fields):
-        issue = svc["jira_api_get"](
-            f"issue/{quote(key)}", {"fields": fields, "updateHistory": "false"}
-        )
-        if not isinstance(issue.get("fields"), dict):
-            raise RuntimeError("Jira did not provide issue data.")
-        return {**issue, "key": key}
-
-    def project_of(issue):
-        return ((issue.get("fields") or {}).get("project") or {}).get("key", "")
-
-    def get_scope(issue_key, fields):
-        issue = get_issue(issue_key, fields)
-        project = project_of(issue)
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,39}", project):
-            raise RuntimeError("The Jira project is unavailable.")
-        preferences = svc["workspace_preferences"]()
-        if preferences and any(
-            item["key"] == project and item["mode"] == "excluded"
-            for item in preferences["projects"]
-        ):
-            raise PermissionError("This project is excluded in Workspace settings.")
-        return issue, project
 
     @app.get("/api/issues/<issue_key>/knowledge/briefing")
     def briefing(issue_key):
@@ -460,7 +779,7 @@ def register(app, svc):
         acceptance = acceptance_field()
         try:
             issue, project = get_scope(
-                issue_key, FIELDS + (f",{acceptance}" if acceptance else "")
+                svc, issue_key, FIELDS + (f",{acceptance}" if acceptance else "")
             )
         except PermissionError as error:
             return jsonify({"error": str(error)}), 403
@@ -633,19 +952,19 @@ def register(app, svc):
                             svc["jira_description_text"],
                             acceptance,
                         )
-            rows = search(db, scope, "", project, tokens)
+            rows = search(db, scope, "", project, tokens, include_sources=True)
         except RuntimeError:
             return jsonify({"error": "Jira project access could not be verified."}), 503
         finally:
             db.close()
-        results, stale = verified_results(rows, "", None, project, {})
+        results, stale = verify(rows, "", None, project, {})
         return jsonify(
             {
                 "results": results,
                 "staleHistory": stale,
                 "moreHistory": False,
-                "coverage": "Recent Jira issues and imported history in this project. Ticket-specific Word documents and private context stay in their tickets.",
-                "assessment": "Review these Jira issues for reuse."
+                "coverage": "Recent Jira issues, imported history and authorized documentation sources in this project. Ticket-specific Word documents and private context stay in their tickets.",
+                "assessment": "Review these sources for reuse."
                 if results
                 else "No match in the Jira evidence checked. This does not establish that the functionality is absent.",
             }
@@ -661,7 +980,7 @@ def register(app, svc):
             return jsonify({"error": "Invalid knowledge sync request."}), 400
         acceptance = acceptance_field()
         try:
-            _, project = get_scope(issue_key, "project")
+            _, project = get_scope(svc, issue_key, "project")
             db = svc["get_db"]()
             try:
                 row = db.execute(
@@ -757,7 +1076,7 @@ def register(app, svc):
         acceptance = acceptance_field()
         try:
             issue, project = get_scope(
-                issue_key, FIELDS + (f",{acceptance}" if acceptance else "")
+                svc, issue_key, FIELDS + (f",{acceptance}" if acceptance else "")
             )
         except PermissionError as error:
             return jsonify({"error": str(error)}), 403
@@ -782,7 +1101,7 @@ def register(app, svc):
                 svc["word_paragraph_is_replaceable"],
                 memory_for_ticket,
             )
-            rows = search(db, scope, issue_key, project, tokens)
+            rows = search(db, scope, issue_key, project, tokens, include_sources=True)
             validated_guidance = {
                 f"guidance:{row['id']}": row["version"]
                 for row in memory_for_ticket(db, issue_key)
@@ -793,78 +1112,17 @@ def register(app, svc):
             ).fetchone()
         finally:
             db.close()
-        results, stale = verified_results(
-            rows, issue_key, issue, project, validated_guidance
-        )
+        results, stale = verify(rows, issue_key, issue, project, validated_guidance)
         return {
             "project": project,
             "results": results,
             "historyImported": bool(sync),
             "moreHistory": bool(sync and not sync["complete"]),
             "staleHistory": stale,
-            "coverage": "Searches indexed Jira history for this project and up to four recent analyzed and four approved Word documents for this ticket, plus validated guidance and confirmed references. Results are terminology matches.",
+            "coverage": "Searches indexed Jira history and authorized documentation sources for this project, plus recent Word sections, validated guidance and confirmed references for this ticket. Results are terminology matches.",
             "assessment": (
                 "Review these sources for reuse or extension before proposing a new solution."
                 if results
                 else "No match in the available sources. This does not establish that the functionality is absent."
             ),
         }
-
-    def verified_results(rows, issue_key, issue, project, validated_guidance):
-        results = []
-        checked = {issue_key: issue} if issue else {}
-        sections_seen = set()
-        stale = False
-        for row in rows:
-            key = row["issue_key"]
-            if key not in checked:
-                if len(checked) >= 13:
-                    continue
-                try:
-                    checked[key] = get_issue(key, "project,updated")
-                except RuntimeError:
-                    checked[key] = None
-            live = checked[key]
-            if not live or project_of(live) != project:
-                continue
-            metadata = json.loads(row["metadata"])
-            if row["kind"] == "Historical Jira" and metadata["updated"] != live[
-                "fields"
-            ].get("updated"):
-                stale = True
-                continue
-            if row["kind"] == "Validated Word guidance" and (
-                validated_guidance.get(row["source_id"]) != metadata["learningVersion"]
-            ):
-                continue
-            if metadata.get("sectionId"):
-                section = (
-                    metadata.get("reviewId") or metadata.get("reportId"),
-                    metadata["sectionId"],
-                )
-                if section in sections_seen:
-                    continue
-                sections_seen.add(section)
-            # Related issue keys from a cached Jira payload have not had their own
-            # access verified. Keep indexed links for internal provenance only.
-            metadata.pop("links", None)
-            results.append(
-                {
-                    "sourceId": row["source_id"],
-                    "sourceVersion": row["version"],
-                    "issueKey": key,
-                    "kind": row["kind"],
-                    "title": row["title"],
-                    "excerpt": row["excerpt"] or row["body"][:400],
-                    "evidence": metadata,
-                    "relationship": metadata.get("relationship")
-                    or (
-                        "Current Jira evidence"
-                        if row["kind"] == "Historical Jira" and key == issue_key
-                        else "Possible reuse · terminology match"
-                    ),
-                }
-            )
-            if len(results) == 8:
-                break
-        return results, stale
